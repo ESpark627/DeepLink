@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#05070f">
+  <title>DeepLink深度连接 · 悬浮窗</title>
+  <link rel="stylesheet" href="float.css?v=__VERSION__">
+</head>
+<body>
+  <!-- pywebview 无边框置顶小窗（380×190），透明深色背景 -->
+  <div class="wrap" id="wrap">
+    <div class="row-top">
+      <div class="clock">
+        <div class="time mono" id="f-time">--:--:--</div>
+        <div class="date" id="f-date">----年--月--日 周-</div>
+      </div>
+      <div class="brand">DEEPLINK</div>
+    </div>
+    <div class="row-main">
+      <div class="dev">
+        <div class="dev-label">主设备</div>
+        <div class="dev-name" id="f-dev">等待设备…</div>
+      </div>
+      <div class="dev-batt" id="f-batt"></div>
+    </div>
+    <div class="row-foot">
+      <span class="hint">双击打开主界面 · 按住拖动</span>
+      <span class="cpu mono" id="f-cpu">CPU --°C</span>
+    </div>
+  </div>
+  <script src="float.js?v=__VERSION__"></script>
+</body>
+</html>

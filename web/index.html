@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#05070f">
+  <title>DeepLink深度连接</title>
+  <script>window.__DEEPLINK_LOCAL__ = "__LOCAL__" === "1";</script>
+  <link rel="stylesheet" href="style.css?v=__VERSION__">
+</head>
+<body>
+
+  <!-- ================= 顶栏 ================= -->
+  <header id="topbar">
+    <div class="top-seg" id="conn-seg">
+      <span class="conn-dot" id="conn-dot"></span>
+      <span class="conn-text" id="conn-text">未连接</span>
+    </div>
+        <span class="chip role-chip mono" id="role-chip" title="本机在DeepLink深度连接里的角色">—</span>
+    <div class="top-seg grow name-seg">
+      <input id="device-name" class="name-input" type="text" maxlength="16" placeholder="本机名称"
+             spellcheck="false" autocomplete="off" autocapitalize="off">
+    </div>
+    <div class="top-seg pair-box hidden" id="pair-box">
+      <input id="pair-code" class="code-input mono" type="text" inputmode="numeric" maxlength="4"
+             placeholder="配对码" spellcheck="false" autocomplete="off">
+      <button id="pair-send" class="btn-neon" type="button">验证</button>
+    </div>
+  </header>
+
+  <main id="main">
+
+    <!-- ============ PC：配对面板 ============ -->
+    <section class="panel pc-only" id="pair-panel">
+      <div class="panel-title">
+        <h2>配对</h2>
+        <label class="switch-row">
+          <span class="switch-label">启用配对验证</span>
+          <span class="switch"><input type="checkbox" id="pairing-switch"><span class="track"><span class="knob"></span></span></span>
+        </label>
+      </div>
+      <div class="pair-code mono" id="pair-code-big">----</div>
+      <div class="subtitle">手机访问地址（同一 Wi-Fi；首次打开需接受证书提示）</div>
+      <div class="ip-list" id="ip-list"></div>
+    </section>
+
+    <!-- ============ 功能开关卡片区 ============ -->
+    <section class="panel" id="feature-panel">
+      <div class="panel-title">
+        <h2>功能开关</h2>
+        <span class="chip mono" id="feature-sum">0/5 开启</span>
+        <span class="chip mono" id="pc-target-label">等待被控端接入…</span>
+      </div>
+      <div class="cards" id="feature-cards"><!-- 卡片由 app.js 按 FEATURES 配置生成 --></div>
+      <div class="echo-warn" id="echo-warn" hidden></div>
+      <div class="legacy-note" id="legacy-note" hidden>
+        当前浏览器不支持实时音视频（例如 iOS 10.3 的旧版 Safari），已自动切换为兼容模式：
+        配对、设备列表、电脑状态和监控面板仍可使用；麦克风、扬声器、摄像头和防睡眠不可用。
+      </div>
+    </section>
+
+    <!-- ============ 电量（本机 + 已连设备） ============ -->
+    <section class="panel" id="batt-panel">
+      <div class="panel-title"><h2>电量</h2><span class="chip mono" id="batt-sum">—</span></div>
+      <div class="batt-strip" id="batt-strip"><div class="empty">暂无电量数据（连接手机后自动显示）</div></div>
+    </section>
+
+    <!-- ============ 电脑状态区 ============ -->
+    <section class="panel" id="status-panel">
+      <div class="panel-title">
+        <h2>电脑状态</h2>
+        <span class="chip mono" id="status-ts">—</span>
+      </div>
+      <div class="status-grid">
+        <div class="stat cpu-stat">
+          <div class="stat-head"><span class="stat-k">CPU</span><span class="stat-name" id="cpu-name">—</span></div>
+          <div class="stat-main">
+            <span class="stat-value big" id="cpu-temp">--°C</span>
+            <span class="stat-sub mono" id="cpu-load">负载 --%</span>
+          </div>
+          <div class="src-line mono" id="cpu-temp-src">温度来源: 自动</div>
+          <div class="bar"><i id="cpu-load-bar"></i></div>
+          <div class="chips" id="cpu-clocks"></div>
+        </div>
+        <div class="stat">
+          <div class="stat-head"><span class="stat-k">GPU</span><span class="stat-name" id="gpu-name">—</span></div>
+          <div class="stat-trio">
+            <div class="trio-item"><span class="trio-k">温度</span><span class="stat-value mono" id="gpu-temp">--°C</span></div>
+            <div class="trio-item"><span class="trio-k">负载</span><span class="stat-value mono" id="gpu-load">--%</span></div>
+            <div class="trio-item"><span class="trio-k">显存</span><span class="stat-value mono" id="gpu-mem">--GB</span></div>
+          </div>
+          <div class="bar"><i id="gpu-load-bar"></i></div>
+        </div>
+        <div class="stat">
+          <div class="stat-head"><span class="stat-k">内存</span><span class="stat-value mono" id="ram-text">--/--GB</span></div>
+          <div class="bar"><i id="ram-bar"></i></div>
+        </div>
+        <div class="stat" id="fan-stat">
+          <div class="stat-head"><span class="stat-k">风扇</span></div>
+          <div class="rows" id="fan-list"></div>
+        </div>
+        <div class="stat hidden" id="pc-battery-stat">
+          <div class="stat-head"><span class="stat-k">电脑电池</span><span class="stat-value mono" id="pc-batt">--%</span></div>
+          <div class="bar"><i id="pc-batt-bar"></i></div>
+        </div>
+        <div class="stat">
+          <div class="stat-head"><span class="stat-k">网络</span></div>
+          <div class="net-row">
+            <div class="net-item"><span class="net-arrow up">↑</span><span class="mono" id="net-up">--</span></div>
+            <div class="net-item"><span class="net-arrow down">↓</span><span class="mono" id="net-down">--</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="sensor-hint hidden" id="sensor-hint">当前为虚拟机或硬件传感器不可用：温度、风扇和 GPU 硬件传感器读数无法显示（CPU 负载、内存、网络仍正常）。</div>
+    </section>
+
+    <!-- ============ 高级设置（可折叠） ============ -->
+    <section class="panel collapsible" id="adv-panel">
+      <button class="panel-title collapser" id="adv-btn" type="button" aria-expanded="false">
+        <h2>高级设置</h2>
+        <span class="chev">▾</span>
+      </button>
+      <div class="adv-body" id="adv-body">
+        <label class="field">
+          <span class="field-k">界面语言</span>
+          <select id="language-select" class="sel" data-no-i18n></select>
+        </label>
+        <label class="field">
+          <span class="field-k">虚拟麦克风目标设备</span>
+          <select id="mic-target" class="sel"></select>
+          <span class="field-hint">手机麦克风的声音从哪块虚拟声卡的「录制」端出来。要用「麦克风→电脑」请先装 VB-CABLE（安装包可勾选），然后选名称带 CABLE / VB-Audio 的设备。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">环回采集设备</span>
+          <select id="loopback" class="sel"></select>
+          <span class="field-hint">「电脑声音→手机」抓哪条播放通道的声音。默认选「自动（跟随系统默认输出）」：Windows 里切换默认播放设备后会自动跟着换，一般不用改。只有想固定抓某块声卡时才手动选具体设备。<br><b>注意回声</b>：Windows 默认输出若设成 CABLE Input，手机麦克风（也输出到 CABLE Input）会被环回采回来再传回手机 → 平板听到回声。把默认输出改回扬声器/耳机即可；单开一个开关不会回声。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">手机麦克风回声消除（AEC）</span>
+          <select id="mic-aec" class="sel">
+            <option value="1">开（实验性：平板/手机外放时压回声，单声道采集）</option>
+            <option value="0">关（默认：麦克风最干净）</option>
+          </select>
+          <span class="field-hint">手机浏览器自带的回声消除：同时开着「麦克风→电脑」和「电脑声音→手机」、且手机/平板用扬声器外放时，用来抵消它自己的扬声器被自己麦克风收回去的回声。<br><b>默认关</b>（部分安卓设备开 AEC 后麦克风会有滋滋声/电平拉满——如果打开后声音异常请关掉）。开 AEC 时会改用单声道采集以适配安卓的语音通话采集通道；戴耳机或只开麦克风时不需要开。改动后麦克风开着会自动重新采集一次。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">手机麦克风音质（上传码率）</span>
+          <select id="opus-kbps" class="sel"></select>
+          <span class="field-hint">手机/Mac 麦克风上传到电脑的 Opus 码率：越高越清晰、越占网络。默认 192 kbps；浏览器不支持调整发送码率时会使用浏览器默认值。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">手机麦克风缓冲</span>
+          <select id="latency-ms" class="sel"></select>
+          <span class="field-hint">电脑端播放手机/Mac 麦克风的缓冲，本机试听也使用同一缓冲：越小延迟越低；Wi-Fi 差或听感卡顿时调大（120–200 ms）减少爆音。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">扬声器输出音质（电脑→手机/Mac）</span>
+          <select id="speaker-kbps" class="sel"></select>
+          <span class="field-hint">电脑声音发送到手机/Mac 扬声器的 Opus 码率：越高越接近原声，适合 MacBook Pro 等外放；越高也越占带宽。默认 256 kbps。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">扬声器播放缓冲（电脑→手机/Mac）</span>
+          <select id="speaker-latency-ms" class="sel"></select>
+          <span class="field-hint">手机/Mac 播放电脑声音时的抖动缓冲：越小延迟越低；网络差或听感卡顿时调大。浏览器支持时通过接收端缓冲提示生效，服务端发送队列也会同步调整；默认 80 ms。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">摄像头分辨率</span>
+          <select id="cam-res" class="sel"></select>
+          <span class="field-hint">手机摄像头推流分辨率：越高越清晰，对手机编码和网络压力越大。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">摄像头帧率</span>
+          <select id="cam-fps" class="sel"></select>
+          <span class="field-hint">手机摄像头推流帧率：30 帧流畅，60 帧更顺滑但更耗电。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">配对模式</span>
+          <select id="device-mode" class="sel">
+            <option value="multi">一对多（允许多台手机同时接入）</option>
+            <option value="single">一对一（新设备接入时自动顶掉旧设备）</option>
+          </select>
+          <span class="field-hint">多台手机同时连电脑时怎么处理。切到「一对一」会立即断开其他设备，只留最近活跃的一台；主界面功能开关始终控制「控制对象」（列表里排最前的那台，可在「接入设备」里点「设为控制对象」切换）。</span>
+        </label>
+        <label class="field" id="role-field">
+          <span class="field-k">本机角色（浏览器访问时）</span>
+          <span class="port-row">
+            <select id="role-sel" class="sel">
+              <option value="slave">被控端（作为设备接入电脑）</option>
+              <option value="master">主控端（打开控制界面）</option>
+            </select>
+            <button id="role-apply" class="btn-ghost" type="button">切换角色</button>
+          </span>
+          <span class="field-hint">用浏览器打开本页的电脑第一次进入时会问一次角色：<b>被控端</b>＝像手机/平板一样接入电脑（麦克风/扬声器/摄像头给主控用）；<b>主控端</b>＝打开电脑控制界面（看状态、控制已接入设备、改设置）。电脑端程序窗口和主控网页不会询问；手机/平板自动作为被控端。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">CPU 温度源</span>
+          <span class="port-row">
+            <select id="temp-source" class="sel"></select>
+            <button id="temp-refresh" class="btn-ghost" type="button">刷新</button>
+          </span>
+          <span class="field-hint">主界面「CPU 温度」的读数来源。自动＝优先 CPU 自带传感器；读不到时依次尝试 ACPI 热区、GPU 核心等。你的主板（无 CPU 温度传感器）建议选「AMD Radeon … GPU Core」。列表里「--」表示该传感器当前无读数。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">风扇转速源</span>
+          <select id="fan-source" class="sel"></select>
+          <span class="field-hint">主界面「风扇」显示的来源；自动＝显示全部检测到的风扇（与 FanControl 同源读取）。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">息屏显示颜色（监控面板 / 桌面时钟）</span>
+          <span class="port-row">
+            <input id="mon-color" class="color-input" type="color" value="#00e5ff">
+            <button id="mon-color-reset" class="btn-ghost" type="button">恢复默认</button>
+          </span>
+          <span class="field-hint">手机/平板打开「监控面板」后的全屏纯黑桌面时钟界面里，时钟和状态文字的颜色。改动立即生效，正开着的监控画面也会跟着变色。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">对外显示 IP 地址</span>
+          <select id="public-ip" class="sel"></select>
+          <span class="field-hint">手机访问地址优先显示的局域网 IP。程序仍监听所有网卡，以保证本机窗口正常使用；选「自动」时会列出全部可用地址。</span>
+        </label>
+        <div class="field">
+          <span class="field-k">配对码（4 位数字）</span>
+          <span class="port-row">
+            <input id="pair-code-edit" class="code-input mono" type="text" inputmode="numeric" maxlength="4"
+                   spellcheck="false" autocomplete="off">
+            <button id="pair-code-apply" class="btn-ghost" type="button">应用</button>
+          </span>
+          <span class="field-hint">启用配对验证时，手机/平板第一次接入必须输入此配对码。修改后已配对的设备保持在线，重启程序后需使用新码。</span>
+        </div>
+        <div class="field">
+          <span class="field-k">随机化</span>
+          <span class="port-row">
+            <button id="randomize-now" class="btn-ghost" type="button">立即随机 IP、端口、配对码</button>
+          </span>
+          <label class="switch-row">
+            <span class="switch-label">每次启动时自动随机</span>
+            <span class="switch"><input type="checkbox" id="randomize-start"><span class="track"><span class="knob"></span></span></span>
+          </label>
+          <span class="field-hint">默认关闭。立即随机后请让手机使用新地址和新配对码；当前页面仍可继续操作，重启后旧端口自动关闭。</span>
+        </div>
+        <label class="field">
+          <span class="switch-row">
+            <span class="switch-label">开机自动启动 DeepLink</span>
+            <span class="switch"><input type="checkbox" id="autostart-switch"><span class="track"><span class="knob"></span></span></span>
+          </span>
+          <span class="field-hint">登录 Windows 后自动启动，默认关闭。仅对当前登录用户生效。</span>
+        </label>
+        <label class="field">
+          <span class="switch-row">
+            <span class="switch-label">关闭主窗口时最小化到右下角托盘</span>
+            <span class="switch"><input type="checkbox" id="tray-switch"><span class="track"><span class="knob"></span></span></span>
+          </span>
+          <span class="field-hint">默认开启。关闭此选项后，关闭主窗口会按旧版行为直接退出程序；可从托盘菜单重新打开窗口或退出。</span>
+        </label>
+        <label class="field">
+          <span class="switch-row">
+            <span class="switch-label">连接异常断开时提醒</span>
+            <span class="switch"><input type="checkbox" id="disconnect-alert-switch"><span class="track"><span class="knob"></span></span></span>
+          </span>
+          <span class="field-hint">默认开启。手机或平板意外息屏、断网，或麦克风/扬声器/摄像头连接中断时，电脑任务栏窗口会闪烁并播放 Windows 自带提示音。</span>
+        </label>
+        <label class="field">
+          <span class="field-k">服务端口（改动立即生效，旧端口重启后自动关闭）</span>
+          <span class="port-row">
+            <input id="srv-port" class="code-input mono" type="number" min="1024" max="65534" inputmode="numeric">
+            <button id="port-apply" class="btn-neon" type="button">应用</button>
+          </span>
+          <span class="field-hint" id="port-hint">手机访问地址: —</span>
+          <span class="field-hint">主端口 +1 自动作为安全端口（手机麦克风/摄像头必须走 https）。请避开浏览器屏蔽端口：6665–6669、6000、6566、10080、5060/5061 等，推荐 8000–8999。旧端口重启后自动关闭。</span>
+        </label>
+      </div>
+    </section>
+
+    <!-- ============ 摄像头区 ============ -->
+    <section class="panel" id="cam-panel">
+      <div class="panel-title"><h2>摄像头</h2><span class="chip mono" id="cam-time">—</span></div>
+      <div class="cam-box" id="cam-box">
+        <img id="cam-preview" alt="摄像头预览" hidden>
+        <div class="cam-ph" id="cam-ph"><span class="cam-ph-text">无画面</span><span id="cam-spinner" class="loading-spinner hidden" aria-hidden="true"></span></div>
+      </div>
+      <div class="cam-info mono" id="cam-info">等待推流…</div>
+      <div class="cam-face-row" id="cam-face-row">
+        <span class="field-k">手机摄像头</span>
+        <span class="seg" id="cam-face-seg">
+          <button type="button" class="seg-btn" data-face="user" id="cam-face-user">前摄</button>
+          <button type="button" class="seg-btn" data-face="environment" id="cam-face-env">后摄</button>
+        </span>
+        <span class="field-hint">前摄＝对着自己，后摄＝拍前方。在手机上点直接切换本机摄像头；在电脑上点会远程切换手机端（无需重新开开关）。</span>
+      </div>
+    </section>
+
+    <!-- ============ 接入设备（手机/电脑都显示；电脑端可管理） ============ -->
+    <section class="panel" id="dev-panel">
+      <div class="panel-title"><h2>接入设备</h2><span class="chip mono" id="dev-count">0 台</span>
+        <span class="chip mono" id="dev-mode-chip">模式: —</span></div>
+      <div class="dev-primary-line mono" id="dev-primary-line">当前：暂无设备接入</div>
+      <div class="dev-list" id="dev-list"></div>
+    </section>
+
+    <!-- ============ PC：混音 ============ -->
+    <section class="panel pc-only" id="mix-panel">
+      <div class="mix-row">
+        <div class="mix-info">
+          <h2>电脑声音 → 虚拟麦克风</h2>
+          <p>把电脑正在播放的声音接入虚拟麦克风（Soundpad 式混音）</p>
+        </div>
+        <span class="switch lg"><input type="checkbox" id="mix-switch"><span class="track"><span class="knob"></span></span></span>
+      </div>
+    </section>
+
+    <!-- ============ PC：本机试听（测手机麦克风） ============ -->
+    <section class="panel pc-only" id="monitor-panel">
+      <div class="mix-row">
+        <div class="mix-info">
+          <h2>本机试听 · 测手机麦克风</h2>
+          <p>把手机麦克风的声音直接在本机播放出来，用来确认麦克风有没有收到声音</p>
+        </div>
+        <span class="switch lg"><input type="checkbox" id="monitor-switch"><span class="track"><span class="knob"></span></span></span>
+      </div>
+      <label class="field">
+        <span class="field-k">试听输出设备</span>
+        <select id="monitor-target" class="sel"></select>
+        <span class="field-hint">试听声音从哪块声卡播放。自动＝首选本机扬声器/耳机（避开虚拟声卡和 CABLE，防止试听声音又灌回虚拟麦克风造成回声）。<b>注意</b>：同时开着「电脑声音 → 手机」时，试听声音会被环回采集传给手机（回传回声）；测完麦克风请关掉本机试听。</span>
+      </label>
+      <div class="lvl-row">
+        <div class="lvl-item">
+          <span class="lvl-k">手机麦克风电平</span>
+          <span class="lvl-bar"><i id="lvl-mic"></i></span>
+          <span class="lvl-v mono" id="lvl-mic-v">0%</span>
+        </div>
+        <div class="lvl-item">
+          <span class="lvl-k">电脑声音采集电平</span>
+          <span class="lvl-bar"><i id="lvl-cap"></i></span>
+          <span class="lvl-v mono" id="lvl-cap-v">0%</span>
+        </div>
+      </div>
+      <span class="field-hint" id="lvl-hint">对着手机说话看第一条、在电脑放点音乐看第二条：条子有跳动就说明对应链路在传声音。</span>
+    </section>
+
+  </main>
+
+  <!-- ============ 页脚 ============ -->
+  <footer id="footer">
+    <span class="mono" id="ft-latency">延迟 — ms</span>
+    <span class="mono" id="ft-version">DeepLink</span>
+  </footer>
+
+  <!-- ============ OLED 监控覆盖层（纯黑底） ============ -->
+  <div id="monitor" class="monitor" hidden>
+    <div class="mon-top">
+      <span class="mon-tag">DEEPLINK · MONITOR</span>
+      <span class="mon-date mono" id="mon-date">—</span>
+    </div>
+    <div class="mon-clock-big mono" id="mon-ts">--:--:--</div>
+    <div class="mon-main">
+      <div class="mon-cell">
+        <div class="mon-k">CPU 温度</div>
+        <div class="mon-v" id="mon-cpu">--°C</div>
+        <div class="mon-s mono" id="mon-cpu-load">负载 --%</div>
+      </div>
+      <div class="mon-cell">
+        <div class="mon-k">GPU 温度</div>
+        <div class="mon-v" id="mon-gpu">--°C</div>
+        <div class="mon-s mono" id="mon-gpu-load">负载 --%</div>
+      </div>
+      <div class="mon-cell">
+        <div class="mon-k">内存占用</div>
+        <div class="mon-v" id="mon-ram">--%</div>
+        <div class="mon-s mono" id="mon-ram-text">--/--GB</div>
+      </div>
+      <div class="mon-cell">
+        <div class="mon-k">网络下行</div>
+        <div class="mon-v" id="mon-net">--</div>
+        <div class="mon-s mono" id="mon-net-d">↓-- ↑--</div>
+      </div>
+    </div>
+    <div class="mon-bottom">
+      <div class="mon-fans" id="mon-fans"></div>
+      <div class="mon-clocks" id="mon-clocks"></div>
+    </div>
+    <div class="mon-exit">点按任意处退出</div>
+  </div>
+
+  <!-- 全黑模式：铺满视口的纯黑覆盖层，点按唤醒 -->
+  <div id="blackout" class="blackout" role="button" tabindex="0" aria-label="点按屏幕唤醒" hidden></div>
+
+  <!-- ============ 首次进入：选择本机角色（浏览器访问的电脑才询问） ============ -->
+  <div id="role-modal" class="role-modal" hidden>
+    <div class="role-card">
+      <div class="role-badge mono">DEEPLINK · ROLE</div>
+      <h2>这台电脑怎么用？</h2>
+        <p class="role-desc">第一次用浏览器打开DeepLink深度连接的电脑，需要选一次角色（之后会记住，可在「高级设置 → 本机角色」里改）。</p>
+      <div class="role-options">
+        <button id="role-slave" class="role-opt" type="button">
+          <span class="role-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M10.5 18.6h3"/></svg></span>
+          <span class="role-name">被控端</span>
+          <span class="role-sub">像手机/平板一样接入：本机的麦克风、扬声器、摄像头给主控电脑用</span>
+        </button>
+        <button id="role-master" class="role-opt" type="button">
+          <span class="role-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/></svg></span>
+          <span class="role-name">主控端</span>
+          <span class="role-sub">打开控制界面：看电脑状态、控制已接入的设备、改设置</span>
+        </button>
+      </div>
+      <div class="role-foot">手机 / 平板打开会自动作为被控端，不会询问；主控端的程序窗口与主控网页也不询问。</div>
+    </div>
+  </div>
+
+  <!-- 电脑声音 → 手机的远端音频出口 -->
+  <audio id="remote-audio" autoplay playsinline></audio>
+
+  <!-- 按需加载音频/传感器数据或启动服务时的加载指示 -->
+  <div id="loading-chip" class="hidden" role="status" aria-live="polite">
+    <span class="loading-spinner" aria-hidden="true"></span>
+    <span class="loading-text">正在加载…</span>
+  </div>
+
+  <script src="i18n-data.js?v=__VERSION__"></script>
+  <script src="i18n.js?v=__VERSION__"></script>
+  <script src="app.js?v=__VERSION__"></script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DeepLink 摄像头画面</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #cam {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    object-fit: contain; background: #000; display: block;
+  }
+  #hint {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #7f8ea3; font: 14px/1.6 "Segoe UI", system-ui, sans-serif;
+    letter-spacing: .06em; pointer-events: none; text-align: center; padding: 0 24px;
+  }
+  #hint b { color: #00e5ff; font-weight: 600; }
+  #hint[hidden] { display: none; }
+</style>
+</head>
+<body>
+  <img id="cam" alt="" src="/api/cam/stream">
+  <div id="hint">等待手机摄像头画面…<br>请先在手机端打开 <b>摄像头 → 电脑</b> 开关</div>
+<script>
+(function () {
+  var img = document.getElementById('cam');
+  var hint = document.getElementById('hint');
+  var q = new URLSearchParams(location.search);
+  // ?fit=cover 让画面铺满（OBS 里想裁掉黑边时用）
+  if (q.get('fit') === 'cover') img.style.objectFit = 'cover';
+  if (q.get('fit') === 'fill') img.style.objectFit = 'fill';
+  var retryTimer = 0;
+  function retry() {
+    if (retryTimer) return;
+    retryTimer = setTimeout(function () {
+      retryTimer = 0;
+      img.src = '/api/cam/stream?t=' + Date.now();
+    }, 1500);
+  }
+  img.addEventListener('error', function () { hint.hidden = false; retry(); });
+  function check() {
+    if (img.naturalWidth > 0) { hint.hidden = true; }
+    else { hint.hidden = false; }
+  }
+  setInterval(check, 500);
+  // 流断了（手机上关掉摄像头）后自动重连
+  setInterval(function () {
+    if (img.complete && img.naturalWidth === 0) retry();
+  }, 2000);
+})();
+</script>
+</body>
+</html>
