@@ -3,7 +3,16 @@
 > 版本规则：每个迭代版本号 +0.01，从 1.03 起顺位。
 > 本文件只随项目/源码更新，不打进安装包。
 
-## 1.36（本次）
+## 1.37（本次）
+
+- **手机端电脑状态自动显示。** 修复手机/平板页面必须展开「高级设置」才能显示电脑状态、更新不及时的问题：前端 `needsFullRuntime()` 在收到服务端 `welcome` 后对所有被控端返回 true，手机/平板以及旧浏览器轮询模式接入后会持续请求 `?full=1`，不再依赖手机开启「状态监视」或展开高级设置；PC 主控页原有逻辑不变。服务端的显式完整的 state 请求同样会立即启动并续租状态采集。
+- **高级设置新增「更新频率（秒）」。** 服务端 `status_interval` 默认 1 秒，可设置 1–10 秒，替换旧的内部 `monitor_interval`；它统一控制 WebSocket 状态推送、旧浏览器设备轮询中的状态注入和浏览器 `?full=1` 轮询。修改后立即保存并向所有客户端广播。状态采集租约改为 `max(8 秒, 更新频率 + 2 秒)`；前端 WS 状态数据的新鲜度窗口随刷新间隔调整，避免大于 4 秒的间隔被误判为过期。
+- **界面与多语言。** 高级设置界面语言下方新增「更新频率（秒）」数字输入和「应用」按钮，仅接受 1–10 的整数；9 种语言的标签、说明、保存成功和非法值提示均补齐（i18n 数组 364→368）。
+- **验证：** `tests/web_mobile_status_test.py` PASS 20/0；`tests/web_pc_status_test.py` PASS 8/0；`tests/web_small_screen_test.py` PASS 30/0；`tests/web_blackout_test.py` PASS 40/0；`tests/status_reading_test.py` PASS 22/0（用 `DEEPLINK_SENSOR_HELPER_FILE` 隔离本机提权助手状态）；`tests/sensor_helper_test.py` PASS 19/0；Node `--check web/app.js` / `web/i18n.js` / `web/i18n-data.js`、`tests/js_check.py web/app.js`、`python -m compileall -q server tests main.py gui` 均通过。
+- **1.37 发布验证：** PyInstaller 构建成功（`dist\DeepLink\DeepLink.exe` 8,951,118 字节，2026-12-16 17:34:45，SHA256 `5C62C79B6E54516683C68047C658D47B7BF453821D76D2CC22F80CF2DE59F07D`；`dist\DeepLink\DeepLink.sys` 不存在）。ISCC 编译 `DeepLink-Setup-1.37.exe` 成功（110,821,349 字节，2026-12-16 17:35:26，ProductVersion 1.37，FileVersion 1.37.0，SHA256 `A341AD6281311BF1359828B705D7EEF806CCFAF61083C8AFED34D9D14F6A8CEA`；日志确认 9 种安装语言、两份 README、`LICENSE` 和 `LICENSING.md`，且无 `DeepLink.sys`）。打包烟测：冻结版从隔离副本以 `--no-window --multi --port 8780` 启动，`/api/state?light=1` 返回 `server.version=1.37`、pairing true、`settings.statusInterval=1`，首屏 `status`/`audio` 为空；打包版上运行 `tests/web_mobile_status_test.py` PASS 20/0（无需展开高级设置即显示并持续刷新状态、更新频率校验和 6 秒频率生效）。测试进程、临时数据与测试服务已清理；升级请以管理员运行 `DeepLink-Setup-1.37.exe`。
+- **版本号 1.37。**
+
+## 1.36（上一版）
 
 - **代码级资源释放与连接生命周期审计中的修复。** 沿用已有的 `_drop_track` 保护，并补齐审计发现的释放路径：麦克风采集中途关闭时持续 drain 轨道，避免未消费的音频帧堆积；`StatusCollector.stop()` 会等待采集线程退出，采集线程结束时关闭 LibreHardwareMonitor 的 Computer，Windows PDH 句柄也在异常路径关闭；`_push_status` 的状态检测循环出现单次异常时不再直接退出。
 - **前端生命周期。** 关闭「iOS 兼容模式」、释放防睡眠或登录态失效时，隐藏的兼容视频会停止轨道、清空 `srcObject` 并移除节点；Wake Lock 请求使用代次校验，避免已释放的旧请求重新生效；设备被踢或重新进入配对时停止媒体会话并关闭 PC；手机端 WebRTC 连接失败采用有上限的指数退避重连（最多 5 次，约 0.5–8 秒），成功后重置，不再无限快速重建 PC；远端音频的 `MediaStream` 引用会被释放；摄像头快照轮询只在页面可见且摄像头活跃时执行。

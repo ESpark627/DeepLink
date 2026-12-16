@@ -33,7 +33,7 @@ DEFAULTS = {
     "cam_width": 1280,
     "cam_height": 720,
     "cam_fps": 30,
-    "monitor_interval": 1.5,
+    "status_interval": 1,       # 电脑状态等信息的刷新间隔（秒，1-10）
     "float_x": None,
     "float_y": None,
     "device_mode": "multi",     # multi=一对多 / single=一对一（新设备顶掉旧设备）
@@ -140,4 +140,5 @@ class Settings:
                  "cam_width", "cam_height", "cam_fps",
                  "port", "device_mode", "temp_source", "fan_source", "monitor_color",
                  "public_ip", "pair_code", "randomize_on_start",
-                 "autostart", "minimize_to_tray", "disconnect_alert", "language")}
+                 "autostart", "minimize_to_tray", "disconnect_alert", "language",
+                 "status_interval")}

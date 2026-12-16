@@ -33,6 +33,7 @@ class LegacyPeer:
         self.connected_at = time.time()
         self._q = asyncio.Queue(maxsize=256)
         self.polling = False
+        self.last_poll_status_at = 0.0
 
     async def send(self, obj):
         try:

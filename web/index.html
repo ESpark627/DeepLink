@@ -126,6 +126,14 @@
           <select id="language-select" class="sel" data-no-i18n></select>
         </label>
         <label class="field">
+          <span class="field-k">更新频率（秒）</span>
+          <span class="port-row">
+            <input id="status-interval" class="code-input mono" type="number" min="1" max="10" step="1" inputmode="numeric">
+            <button id="status-interval-apply" class="btn-ghost" type="button">应用</button>
+          </span>
+          <span class="field-hint">电脑状态等信息的刷新间隔（1–10 秒），默认 1 秒；修改后会立即应用到电脑和手机端。</span>
+        </label>
+        <label class="field">
           <span class="field-k">虚拟麦克风目标设备</span>
           <select id="mic-target" class="sel"></select>
           <span class="field-hint">手机麦克风的声音从哪块虚拟声卡的「录制」端出来。要用「麦克风→电脑」请先装 VB-CABLE（安装包可勾选），然后选名称带 CABLE / VB-Audio 的设备。</span>

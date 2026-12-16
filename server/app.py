@@ -41,6 +41,7 @@ SETTINGS_CAMEL = {
     "randomize_on_start": "randomizeOnStart",
     "autostart": "autostart", "minimize_to_tray": "minimizeToTray",
     "disconnect_alert": "disconnectAlert",
+    "status_interval": "statusInterval",
     "language": "language",
 }
 SESSION_IDLE = 30 * 24 * 3600
@@ -53,6 +54,10 @@ LEGACY_KICKED_TTL = 120.0
 DISCONNECT_ALERT_COOLDOWN = 30.0
 FULL_STATE_LEASE = 8.0       # 显式 full 状态请求的租约，浏览器持续轮询续期
 IDLE_RECYCLE_DELAY = 12.0    # 重型库加载过、且所有功能关闭后多久回收进程
+STATUS_INTERVAL_MIN = 1
+STATUS_INTERVAL_MAX = 10
+STATUS_INTERVAL_DEFAULT = 1
+STATUS_PUSH_TICK = 0.5        # 状态推送循环的维护粒度（实际发送仍按 status_interval）
 
 
 def _query_flag(request, name):
@@ -65,6 +70,15 @@ def _query_flag(request, name):
 
 def _settings_camel(s):
     return {camel: s.get(snake) for snake, camel in SETTINGS_CAMEL.items()}
+
+
+def _status_interval_seconds(settings):
+    """设置中的状态刷新间隔（秒）；坏值回退默认值。"""
+    try:
+        v = int(round(float(settings.get("status_interval", STATUS_INTERVAL_DEFAULT))))
+    except Exception:
+        v = STATUS_INTERVAL_DEFAULT
+    return float(max(STATUS_INTERVAL_MIN, min(STATUS_INTERVAL_MAX, v)))
 
 
 def lan_ips():
@@ -692,8 +706,15 @@ class Server:
         self._reclaim_handler = handler
 
     def touch_full_state(self):
-        self._explicit_full_until = time.monotonic() + FULL_STATE_LEASE
+        self._explicit_full_until = time.monotonic() + self._full_lease_seconds()
         self._idle_since = None
+
+    def _status_interval(self):
+        return _status_interval_seconds(self.settings)
+
+    def _full_lease_seconds(self):
+        # 刷新间隔大于默认租约时，必须保证下一轮 full 轮询前状态采集不会提前关闭。
+        return max(FULL_STATE_LEASE, self._status_interval() + 2.0)
 
     def _idle_reclaim_allowed(self):
         if self._reclaim_handler is None or self._shutting_down:
@@ -1466,7 +1487,8 @@ class Server:
         limits = {"latency_ms": (20, 300), "speaker_latency_ms": (20, 300),
                   "opus_kbps": (16, 510), "speaker_kbps": (16, 510),
                   "cam_width": (160, 1920), "cam_height": (120, 1080),
-                  "cam_fps": (5, 60)}
+                  "cam_fps": (5, 60),
+                  "status_interval": (STATUS_INTERVAL_MIN, STATUS_INTERVAL_MAX)}
         # 手机麦克风回声消除（AEC）开关（布尔）
         if "mic_aec" in data or "micAec" in data:
             v = data.get("mic_aec", data.get("micAec"))
@@ -1526,6 +1548,9 @@ class Server:
             v = max(lo, min(hi, v))
             self.settings.set(snake, v)
             out[camel] = v
+        if "statusInterval" in out and time.monotonic() < self._explicit_full_until:
+            # 修改刷新间隔时同步续期，避免旧租约在客户端应用新间隔前到期。
+            self.touch_full_state()
         self._apply_audio_settings()
         await self._broadcast_settings()
         return web.json_response({"ok": True, "settings": out})
@@ -1822,8 +1847,10 @@ class Server:
                 continue
         rt = self._runtime
         status = getattr(rt, "status", None) if rt is not None else None
-        messages.append({"type": "status",
-                         "status": status.snapshot() if status is not None else None})
+        if time.monotonic() - float(getattr(peer, "last_poll_status_at", 0.0)) >= self._status_interval():
+            peer.last_poll_status_at = time.monotonic()
+            messages.append({"type": "status",
+                             "status": status.snapshot() if status is not None else None})
         return web.json_response({"ok": True, "messages": messages})
 
     async def _h_device_leave(self, request):
@@ -2104,11 +2131,13 @@ class Server:
 
     async def _push_status(self):
         seen_ids = None
+        last_status_sent = -1e9
+        last_decay = time.monotonic()
         while True:
-            interval = float(self.settings.get("monitor_interval") or 1.5)
-            await asyncio.sleep(interval)
+            await asyncio.sleep(STATUS_PUSH_TICK)
             try:
                 now = time.time()
+                mono = time.monotonic()
                 for token, sess in list(self._sessions.items()):
                     if now - float(sess.get("last_seen") or 0) > SESSION_IDLE:
                         self._sessions.pop(token, None)
@@ -2125,11 +2154,15 @@ class Server:
                     self._sync_cam_target()
                     await self._broadcast_devices()
                     self.sync_media_lifecycle()
-                if self._explicit_full_until and time.monotonic() >= self._explicit_full_until:
+                if self._explicit_full_until and mono >= self._explicit_full_until:
                     self._explicit_full_until = 0.0
                     self.sync_media_lifecycle()
                 # 手机麦克风电平：没有新帧时自然衰减，避免关闭麦克风后电平条一直挂着
-                self.mic_level = float(getattr(self, "mic_level", 0.0) or 0.0) * 0.3
+                decay_dt = max(0.0, mono - last_decay)
+                last_decay = mono
+                if decay_dt:
+                    self.mic_level = (float(getattr(self, "mic_level", 0.0) or 0.0)
+                                      * (0.3 ** (decay_dt / 1.5)))
                 rt = self._runtime
                 status = getattr(rt, "status", None) if rt is not None else None
                 snap = status.snapshot() if status is not None else None
@@ -2137,13 +2170,14 @@ class Server:
                 if ids != seen_ids:
                     seen_ids = ids
                     await self._broadcast_devices()
-                if snap is not None:
+                if snap is not None and (mono - last_status_sent) >= self._status_interval():
                     for peer in list(self.devices.values()):
                         if getattr(peer, "polling", False):
                             continue
                         await peer.send({"type": "status", "status": snap})
                     for obs in list(self._observers.values()):
                         await obs.send({"type": "status", "status": snap})
+                    last_status_sent = mono
                 self._maybe_reclaim_idle()
             except asyncio.CancelledError:
                 raise

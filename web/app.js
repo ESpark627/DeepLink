@@ -309,6 +309,7 @@
     authRequired: false, hasSession: false, pairingInFlight: false, authEpoch: 0,
     autoPairAttempted: false, languageSaving: false,
     advOpen: false, fullLoading: null, fullRetryAt: 0,
+    pollTimer: null, pollIntervalMs: 0,
     loadingCount: 0, loadingShown: false, loadingTimer: null,
     legacyTimer: null, legacyStarting: false, legacyPolling: false, legacyGen: 0
   };
@@ -959,6 +960,17 @@
     if (!Number.isFinite(n)) return fallback;
     return Math.max(lo, Math.min(hi, Math.round(n)));
   }
+  function statusIntervalSeconds(s) {
+    const src = (s && s.statusInterval != null) ? s : currentSettings();
+    return settingInt(src.statusInterval, 1, 1, 10);
+  }
+  /* 轮询间隔由服务端的 status_interval（秒，1–10）驱动，电脑与手机端共用。 */
+  function scheduleStatePolling(seconds) {
+    const intervalSeconds = settingInt(seconds, statusIntervalSeconds(), 1, 10);
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollIntervalMs = intervalSeconds * 1000;
+    state.pollTimer = setInterval(pollState, state.pollIntervalMs);
+  }
   function audioConfigFrom(s) {
     s = s || {};
     return {
@@ -1469,8 +1481,9 @@
     return Math.round(v * 1024) + ' KB/s';
   }
   function statusNow() {
-    /* WS 推送每 1.5s 一次，比 2s 轮询新鲜；WS 断线则退回轮询数据 */
-    if (state.wsStatus && Date.now() - state.wsStatusAt < 4000) return state.wsStatus;
+    /* WS 推送与 full 轮询同受更新频率控制；间隔超过 4 秒时放宽新鲜度窗口，WS 断线则退回轮询数据。 */
+    const freshMs = Math.max(4000, statusIntervalSeconds() * 1000 + 1500);
+    if (state.wsStatus && Date.now() - state.wsStatusAt < freshMs) return state.wsStatus;
     return state.full && state.full.status;
   }
   let sensorHintSince = 0;
@@ -1909,6 +1922,11 @@
       }
     }
     lastAudioCfg = cfg;
+    /* 修改更新频率后立即重排定时器；renderFull 每轮都会调用本函数，间隔没变时保持原定时器。 */
+    const nextIntervalSeconds = statusIntervalSeconds(s);
+    if (state.pollTimer && state.pollIntervalMs !== nextIntervalSeconds * 1000) {
+      scheduleStatePolling(nextIntervalSeconds);
+    }
   }
   /* 温度源 / 风扇源下拉（选项来自 /api/sensors，含实时读数提示） */
   function renderSourceSelects() {
@@ -1990,11 +2008,11 @@
     return !!(state.full && state.full.audio && state.full.status);
   }
   function needsFullRuntime() {
-    /* 主控台页面必须持续加载完整状态，电脑状态信息不能等展开高级设置才出现。
+    /* 主控台与接入后的手机/平板都必须持续加载完整状态，电脑状态信息不能等展开高级设置才出现。
        PC 观察者启动时就直接请求 full=1，WS 握手前也先启动状态采集。 */
     if (isPC) return true;
     if (!state.welcomed) return false;
-    return !!state.features.monitor;
+    return true;
   }
   /* 需要音频/传感器数据时显式请求 full=1；refresh=true 用于已有数据时向服务端续租。
      续租失败保留旧数据并静默重试；首次加载失败仍按 5 秒退避并提示。 */
@@ -2100,6 +2118,11 @@
     setCheck('autostart-switch', s.autostart);
     setCheck('tray-switch', s.minimizeToTray !== false);
     setCheck('disconnect-alert-switch', s.disconnectAlert !== false);
+    const statusEl = $('status-interval');
+    if (statusEl && document.activeElement !== statusEl) {
+      const iv = settingInt(s.statusInterval, 1, 1, 10);
+      if (statusEl.value !== String(iv)) statusEl.value = String(iv);
+    }
   }
 
   /* ============ 渲染：全量快照 ============ */
@@ -2570,6 +2593,33 @@
         }
       });
     }
+    if ($('status-interval') && $('status-interval-apply')) {
+      const applyStatusInterval = async () => {
+        const el = $('status-interval');
+        const v = Number(el.value);
+        if (!Number.isFinite(v) || Math.round(v) !== v || v < 1 || v > 10) {
+          toast('更新频率需为 1–10 之间的整数');
+          el.value = String(statusIntervalSeconds());
+          return;
+        }
+        const current = statusIntervalSeconds();
+        if (v === current) { el.value = String(current); return; }
+        const ok = await postSettings({ statusInterval: v }, '更新频率已更新');
+        if (ok) {
+          el.value = String(v);
+          scheduleStatePolling(v);
+        } else {
+          el.value = String(statusIntervalSeconds());
+        }
+      };
+      $('status-interval-apply').addEventListener('click', applyStatusInterval);
+      $('status-interval').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          applyStatusInterval();
+        }
+      });
+    }
     /* 配对模式 / 温度源 / 风扇源 */
     $('device-mode').addEventListener('change', () => {
       const v = $('device-mode').value;
@@ -2785,7 +2835,7 @@
     loadingBegin();
     pollState().then(loadingEnd, loadingEnd);
     pollSensors();
-    setInterval(pollState, isPC ? 1000 : 2000);
+    scheduleStatePolling();
     setInterval(pollSensors, 5000);
     setInterval(sendTelemetry, 5000);
     startCamPreview();
