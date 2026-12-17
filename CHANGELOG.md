@@ -3,7 +3,16 @@
 > 版本规则：每个迭代版本号 +0.01，从 1.03 起顺位。
 > 本文件只随项目/源码更新，不打进安装包。
 
-## 1.37（本次）
+## 1.38（本次）
+
+- **修复 Windows 录音软件/语音软件里手机麦克风无声。** 根因是 Windows 将 `CABLE Input` 播放端点静音，导致从 `CABLE Output` 录音的应用只能读到全静音。现在每次向 CABLE（VB-Audio）输出打开播放流前，会通过 pycaw 检查并自动取消该端点静音；`CABLE Output` 仍是其他软件应选择的输入设备。
+- **音频稳定性修复。** 音频组件改为共享一个 PyAudio 实例，避免多个实例在 `terminate()` 时互相影响；LoopbackCapture 和 AudioPlayer 在各自音频线程中初始化 COM，修复 `[Errno -9999] Unanticipated host error`；用 pycaw 的 `EndpointVolume` 获取静音控制，避免 `ctypes.cast` 与 comtypes 重复释放导致的访问冲突（0xC0000005）；AudioPlayer 目标切换失败后会自动重试，停止时正确唤醒并等待线程退出。
+- **默认单实例。** 默认启动时若已有任意 DeepLink 实例在运行，会提示从已有托盘图标打开控制台并退出，不再自动占用下一个实例槽位；确需多开时显式使用 `--instance N`，`--multi` 仅供测试。窗口模式异常退出时会停止后台线程并关闭音频。
+- **验证：** `tests/audio_link_test.py` PASS 23/23（测试前预热 PyAudio，消除冷启动导致的电平计时误判）；`tests/status_reading_test.py` PASS 22/0（用 `DEEPLINK_SENSOR_HELPER_FILE` 隔离本机提权助手状态）；CABLE Input 自动解除静音、单实例、设备/默认输出切换探测通过；`python -m compileall -q server tests main.py gui` 通过。已知：持续媒体流下切换 Windows 默认播放设备后，环回采集重建在压力测试中曾等待约 7–10 秒才恢复，这个问题仍会继续跟进优化。
+- **1.38 发布验证：** PyInstaller 构建成功（`dist\DeepLink\DeepLink.exe` 9,584,169 字节，2026-12-17 16:49:02，SHA256 `325C20C0D86BBD5A94C3374CF15FA5FC58710EC038822377CE28C9C4F4DCBDC7`；`dist\DeepLink\DeepLink.sys` 不存在）。ISCC 编译 `DeepLink-Setup-1.38.exe` 成功（111,667,763 字节，2026-12-17 16:50:52，ProductVersion 1.38，FileVersion 1.38.0，SHA256 `0E8358758B76409FC7CEFE2364DAD14F42C2078E665F4F0636CDC4A3867A57BB`；日志确认 9 种安装语言、两份 README、`LICENSE` 和 `LICENSING.md`，且无 `DeepLink.sys`）。打包烟测：冻结版从隔离副本以 `--no-window --multi --port 8791` 启动，`/api/state?light=1` 返回 `server.version=1.38`，full state 含音频字段；先手动静音 CABLE Input 后在 8792 上运行 `tests/audio_link_test.py` PASS 23/23，测试结束 CABLE Input 已自动恢复为非静音。升级请以管理员运行 `DeepLink-Setup-1.38.exe`（当前 live 安装仍是 1.37）。
+- **版本号 1.38。**
+
+## 1.37（上一版）
 
 - **手机端电脑状态自动显示。** 修复手机/平板页面必须展开「高级设置」才能显示电脑状态、更新不及时的问题：前端 `needsFullRuntime()` 在收到服务端 `welcome` 后对所有被控端返回 true，手机/平板以及旧浏览器轮询模式接入后会持续请求 `?full=1`，不再依赖手机开启「状态监视」或展开高级设置；PC 主控页原有逻辑不变。服务端的显式完整的 state 请求同样会立即启动并续租状态采集。
 - **高级设置新增「更新频率（秒）」。** 服务端 `status_interval` 默认 1 秒，可设置 1–10 秒，替换旧的内部 `monitor_interval`；它统一控制 WebSocket 状态推送、旧浏览器设备轮询中的状态注入和浏览器 `?full=1` 轮询。修改后立即保存并向所有客户端广播。状态采集租约改为 `max(8 秒, 更新频率 + 2 秒)`；前端 WS 状态数据的新鲜度窗口随刷新间隔调整，避免大于 4 秒的间隔被误判为过期。
