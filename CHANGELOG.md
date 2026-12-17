@@ -3,7 +3,15 @@
 > 版本规则：每个迭代版本号 +0.01，从 1.03 起顺位。
 > 本文件只随项目/源码更新，不打进安装包。
 
-## 1.38（本次）
+## 1.39（本次）
+
+- **对外访问地址只使用默认路由网卡。** `lan_ips()` 现在优先且只返回系统默认路由对应的 IPv4 地址，避免把 VMware/Hyper-V/VPN 等没有默认路由的虚拟网卡列入“对外显示 IP 地址”和随机化候选；只有系统暂时拿不到默认路由时才回退到主机名解析出的非回环 IPv4。普通电脑只有一个可用地址时，随机 IP 可能保持不变，只会更换端口和配对码。
+- **界面与多语言。** 高级设置“对外显示 IP 地址”的自动选项/提示同步改为“仅默认路由地址”，9 种语言（`source` 和 8 个目标数组索引 100/148/270）均已更新；旧配置中已不存在的 IP 会在界面回退到“自动”，README、新手指南同步说明。
+- **验证：** `tests/lan_ip_test.py` PASS 13/0（默认路由地址读取、失败回退、回环排除、虚拟网卡不进候选、`advertised_ips` 回退、启动随机化只从默认路由地址选 IP）；实际环境 `lan_ips()` 返回 `['192.168.31.250']`，`advertised_ips(auto)` 一致；`python -m compileall -q server tests main.py gui`、`tests/js_check.py web/app.js`、Node `--check web/app.js` / `web/i18n.js` / `web/i18n-data.js` 均通过。
+- **1.39 发布验证：** PyInstaller 构建成功（`dist\DeepLink\DeepLink.exe` 9,584,878 字节，2026-12-17 17:45:54，SHA256 `7B848744F747D316E6C177D6E17976A7A0C05C382A4506846B4496F298CE6B97`；`dist\DeepLink\DeepLink.sys` 不存在）。ISCC 编译 `DeepLink-Setup-1.39.exe` 成功（111,670,901 字节，2026-12-17 17:46:49，ProductVersion 1.39，FileVersion 1.39.0，SHA256 `165F8A86B08464FEB4A44FB5FC981F4A9E759F3F75CCC0303871C4ECFDB9122F`；日志确认 9 种安装语言、两份 README、`LICENSE` 和 `LICENSING.md`，且无 `DeepLink.sys`）。打包烟测：冻结版从隔离副本以 `--no-window --multi --port 8790` 启动，`/api/state?light=1` 返回 `server.version=1.39`、`ips` 与 `allIps` 均为 `192.168.31.250`、`publicIp=auto`；升级请以管理员运行 `DeepLink-Setup-1.39.exe`。
+- **版本号 1.39。**
+
+## 1.38（上一版）
 
 - **修复 Windows 录音软件/语音软件里手机麦克风无声。** 根因是 Windows 将 `CABLE Input` 播放端点静音，导致从 `CABLE Output` 录音的应用只能读到全静音。现在每次向 CABLE（VB-Audio）输出打开播放流前，会通过 pycaw 检查并自动取消该端点静音；`CABLE Output` 仍是其他软件应选择的输入设备。
 - **音频稳定性修复。** 音频组件改为共享一个 PyAudio 实例，避免多个实例在 `terminate()` 时互相影响；LoopbackCapture 和 AudioPlayer 在各自音频线程中初始化 COM，修复 `[Errno -9999] Unanticipated host error`；用 pycaw 的 `EndpointVolume` 获取静音控制，避免 `ctypes.cast` 与 comtypes 重复释放导致的访问冲突（0xC0000005）；AudioPlayer 目标切换失败后会自动重试，停止时正确唤醒并等待线程退出。
