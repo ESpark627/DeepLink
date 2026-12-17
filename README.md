@@ -118,6 +118,8 @@
 
 OBS Virtual Camera 是 OBS Studio 提供的 **DirectShow 虚拟摄像头**，不是 Windows 的 PnP 相机设备。DeepLink 只负责把手机画面写入这个虚拟摄像头；软件能否在摄像头列表里看到它、看到后是否有画面，还取决于软件使用的摄像头接口和虚拟摄像头注册状态。
 
+> **升级到 Windows 11 能否解决？** 不能自动解决。Windows 11 Build 22000+ 只是提供了 `MFCreateVirtualCamera` 接口，供虚拟相机程序自己创建、注册 Media Foundation 虚拟相机；**OBS Virtual Camera 目前仍是 DirectShow 设备，没有使用这个接口**，所以升级系统不会让它自动出现在只支持 Media Foundation/系统相机枚举的软件里。要么 OBS 改用 Media Foundation 实现虚拟摄像头，要么使用其他基于 `MFCreateVirtualCamera` 的虚拟相机方案，才有可能被 Windows 自带相机这类软件识别。OBS 维护者也在 [issue #13439](https://github.com/obsproject/obs-studio/issues/13439) 中说明该虚拟摄像头不是 Media Foundation 设备、不应指望只支持 Media Foundation 的应用识别。
+
 **实测环境（Windows 10 22H2 / Build 19045，DeepLink 1.37）**
 
 | 软件/方式 | 能否列出 OBS Virtual Camera | 实测结果与说明 |
@@ -131,10 +133,10 @@ OBS Virtual Camera 是 OBS Studio 提供的 **DirectShow 虚拟摄像头**，不
 
 **会导致 OBS 虚拟摄像头失效或画面异常的情况**
 
-1. **Windows 10 自带相机等 UWP / Media Foundation 应用**：它们枚举系统相机设备，不枚举 DirectShow 虚拟摄像头。Windows 10 没有系统级虚拟相机 API（微软 `MFCreateVirtualCamera` 最低要求 Windows 11 Build 22000），OBS Virtual Camera 不是 PnP 相机设备，因此自带相机看不到它；没有实体相机时常见报错就是 `0xA00F4244 <NoCamerasAreAttached>`。
+1. **Windows 自带相机等 UWP / Media Foundation 应用**：它们枚举系统相机设备，不枚举 DirectShow 虚拟摄像头。Windows 10 没有系统级虚拟相机 API（微软 `MFCreateVirtualCamera` 最低要求 Windows 11 Build 22000）；Windows 11 虽然具备该 API，但 OBS Virtual Camera 仍是 DirectShow 设备、没有用它创建 Media Foundation 虚拟相机，所以升级到 Windows 11 也不会自动让自带相机识别 OBS Virtual Camera。没有实体相机时常见报错就是 `0xA00F4244 <NoCamerasAreAttached>`。
 2. **新版微信等只通过 Media Foundation / 系统相机枚举的软件**：可能完全看不到 OBS Virtual Camera。社区资料里有通过第三方「摄像头扩展」让微信识别 OBS Virtual Camera 的方案，但 DeepLink 不附带、也不保证；实际是否支持以该软件版本为准。
 3. **只接受实体/PnP 相机设备或签名摄像头驱动的软件**：同样不会看到 OBS Virtual Camera。
-4. **未安装 OBS Studio，或 OBS 虚拟摄像头模块/注册损坏**：没有设备可出现。DeepLink 会自动修复当前用户（HKCU）的 32/64 位 OBS 虚拟摄像头注册；如需系统级（HKLM）修复，可管理员运行 OBS 安装目录下的 `core\win-dshow\data\virtualcam-install.bat`（Steam 版在 `C:\Program Files\steam\steamapps\common\OBS Studio\`），完成后重启目标软件。这个修复不能把 DirectShow 滤镜变成 Windows 系统相机，也不能解决 Windows 10 自带相机/新版微信的枚举问题。
+4. **未安装 OBS Studio，或 OBS 虚拟摄像头模块/注册损坏**：没有设备可出现。DeepLink 会自动修复当前用户（HKCU）的 32/64 位 OBS 虚拟摄像头注册；如需系统级（HKLM）修复，可管理员运行 OBS 安装目录下的 `core\win-dshow\data\virtualcam-install.bat`（Steam 版在 `C:\Program Files\steam\steamapps\common\OBS Studio\`），完成后重启目标软件。这个修复不能把 DirectShow 滤镜变成 Windows 系统相机，也不能解决 Windows 自带相机/新版微信的枚举问题。
 5. **OBS 自己开了「启动虚拟摄像机」，或另一个程序正在写入同一个 OBS Virtual Camera**：同一个虚拟摄像头只能有一个发送方，DeepLink 会写不进去，消费端会黑屏或提示设备占用。
 6. **手机端摄像头没有画面**：手机锁屏/息屏、摄像头开关关闭、网络中断，或 DeepLink 因手机分辨率变化正在重开虚拟摄像头时，目标软件可能黑屏或画面卡住。先在 DeepLink 网页确认快照正常，等手机画面稳定后在目标软件里重新打开摄像头预览。
 7. **系统或应用相机权限被拒绝**：Windows「设置 → 隐私 → 相机」中禁止了该应用，或应用自身没有相机权限；这种情况下任何摄像头都不可用。
