@@ -212,6 +212,33 @@ OBS Virtual Camera 是 OBS Studio 提供的 **DirectShow 虚拟摄像头**，不
 - 被控端浏览器兼容：Android Chrome、iOS/iPadOS Safari（含 17+）、macOS Safari/Chrome、Windows Edge/Chrome；旧浏览器兼容模式通过 HTTPS 轮询支持配对、设备列表、状态和监控（不含实时音视频）。iPhone 5c（iOS 10.3）因 Safari 10.3 没有 WebRTC 不能使用音视频功能（需 iOS 11+）；iPhone 4s（iOS 9.3.6）真机尚未支持，仅验证了 320×480 布局。
 - 提权传感器助手仅随管理员安装到 Program Files 的安装包提供。
 
+### 电脑作为被控端时的系统与浏览器参考
+
+电脑被控端（通过浏览器提供麦克风/摄像头/扬声器的第二台电脑）不需要安装 DeepLink，因此主机端的 Windows 10/11 x64、.NET 8 和 WebView2 要求不适用；它只需要浏览器能访问主机、支持 WebRTC 和相应媒体权限。
+
+**以下内容大多是根据浏览器官方系统要求整理的推断，不是 DeepLink 在本项目中的实测兼容性清单；大多数旧系统组合没有在真机上验证，浏览器官方支持范围也会变化。以实际表现为准：能否打开页面、获得麦克风/摄像头权限并正常出画面，以及对端能否看到被控端设备。**
+
+| 电脑被控端系统（大致年份） | 大致判断 | 参考浏览器 |
+|---|---|---|
+| Windows 11（2021 起） | 推荐 | 当前 Chrome / Edge |
+| Windows 10（2015 起，建议 22H2） | 可用、推荐 | Chrome 支持 Windows 10+；Edge 支持 Windows 10 1709+ |
+| Windows 8.1 / 7 SP1（2013 / 2009） | 不推荐，仅最后版浏览器可尝试 | Chrome 109 / Edge 109，均无后续安全更新 |
+| Windows XP / Vista | 基本不可用 | 没有当前版本的 Chrome / Edge |
+| macOS 13 Ventura 或更新（2022 起） | 推荐 | 当前 Chrome / Edge / Safari |
+| macOS 12 Monterey（2021） | 旧版浏览器可用 | Edge 139–150、Safari 16.4+/17 等；新版本 Chrome/Edge 已不支持 |
+| macOS 11 Big Sur（2020） | 旧版浏览器可用 | Edge 129–138、Safari 16.4+ 等；Edge 151+ 要求 macOS 13+ |
+| macOS 10.15 Catalina（2019） | 勉强可用、不推荐 | Chrome 128 是最后支持版本；较旧 Safari 缺少原生 Wake Lock |
+| macOS 10.14（2018）及更早 | 不建议 | 浏览器过旧，原生 Wake Lock 与安全更新都难以保证 |
+
+说明：
+
+- 以上为按浏览器官方要求推断的本机被控端参考范围，不是本项目逐个验证过的兼容列表；仅 Windows 10 22H2（Build 19045）做过常规浏览器实测，macOS 被控端主要是 Windows 上用 Edge 模拟 Mac UA 验证，真实 Mac 和旧系统组合未系统实测。
+- 原生 Screen Wake Lock 是「防睡眠」的增强能力，大约由 Chrome/Edge 84（2020-07）和 Safari 16.4（2023-03）开始支持；较旧的浏览器可尝试页面里的「iOS 兼容模式」隐藏播放兜底，但不保证。被控端的核心功能依赖浏览器支持 HTTPS 下的 WebRTC 和麦克风/摄像头/扬声器授权。
+- Windows 10 1709+ 是 Edge 的 Windows 支持下限，Chrome 当前要求 Windows 10 或更高版本；Edge 128 起不再支持缺少 SSE3 的 CPU。macOS 13 是当前 Chrome/Edge 新版本的平台要求（截至 2026-12）。
+- 被控端不要求 x64，也不需要管理员权限；需要 x64 的是运行 DeepLink 服务的主机端安装程序。
+
+参考：[Chrome 系统要求](https://support.google.com/chrome/a/answer/7100626)、[Microsoft Edge 支持的操作系统](https://learn.microsoft.com/zh-cn/DeployEdge/microsoft-edge-supported-operating-systems)、[Safari 16.4 发布说明](https://developer.apple.com/cn/documentation/safari-release-notes/safari-16_4-release-notes)、[Chrome 128 是 macOS 10.15 最后一个支持版本](https://support.google.com/chrome/thread/289795700?hl=en)。
+
 ## 许可证与再分发说明
 
 DeepLink深度连接采用 **MIT License + Commons Clause License Condition v1.0**：可以免费使用、修改、分发，也可以用于商业用途；**未经版权人书面许可，不得将本项目本身或其实质性修改版本收费出售、出租或收费分发**，例如在闲鱼等平台出售安装包或源码。完整条款见 [LICENSE](LICENSE)。这是源码可用的许可证，不是 OSI 认证的开源许可证；Commons Clause 的边界以英文原文为准，详见 [LICENSING.md](LICENSING.md)。
