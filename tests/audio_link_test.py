@@ -119,6 +119,13 @@ def main():
     from server import audio_devices as ad
     import probe_switch_default as psw
 
+    # 首次创建 PyAudio/PortAudio 在本机可能耗时数秒；提前预热，避免冷启动延迟
+    # 落进下面的音频电平采样窗口，被误报为采集没有声音。
+    try:
+        ad.list_outputs()
+    except Exception as e:
+        print("PyAudio 预热失败:", e)
+
     orig_name, orig_id = ad._default_endpoint(0)
     eps = psw.enum_endpoints(0, 1)
     cable_ep = next((d for n, d in eps if n and "cable" in n.lower()), None)

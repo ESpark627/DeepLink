@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiohttp
 import numpy as np
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from server.audio_devices import AudioPlayer, CHUNK  # noqa: E402
+from server.app import MonitorPlayer, Server  # noqa: E402
 from server.settings import Settings  # noqa: E402
 from server.webrtc import DevicePeer, TunableOpusEncoder, make_audio_frame  # noqa: E402
 
@@ -122,6 +124,59 @@ def test_objects():
     p.set_buffer_ms(300)
     check("AudioPlayer 300ms 缓冲字节数", p._maxlen == 15 * CHUNK * 2 * 4, p._maxlen)
     check("AudioPlayer 调大缓冲保留现有数据", len(p._buf) == 3 * CHUNK * 2 * 4, len(p._buf))
+
+    # 抖动缓冲预填充：未攒够目标缓冲前输出静音，攒够才开始消耗；欠载后重新预填充。
+    p.set_buffer_ms(60)
+    p._buf = b""
+    p._primed = False
+    p.underruns = 0
+    need = CHUNK * 2 * 4
+    data, _cont = p._cb(None, CHUNK, None, 0)
+    check("AudioPlayer 缓冲未满时输出静音", len(data) == need and data == b"\x00" * need and not p._primed)
+    tone = np.full((CHUNK, 2), 0.25, dtype=np.float32)
+    p.put(tone)
+    p.put(tone)
+    data, _cont = p._cb(None, CHUNK, None, 0)
+    check("AudioPlayer 未攒满 60ms 仍不消耗数据",
+          data == b"\x00" * need and len(p._buf) == 2 * need and not p._primed)
+    p.put(tone)
+    data, _cont = p._cb(None, CHUNK, None, 0)
+    check("AudioPlayer 攒满缓冲后开始输出真实音频",
+          p._primed and len(data) == need and data[:4] != b"\x00\x00\x00\x00" and len(p._buf) == 2 * need,
+          (p._primed, len(p._buf)))
+    data, _cont = p._cb(None, CHUNK, None, 0)
+    check("AudioPlayer 预填充后继续消耗剩余缓冲", p._primed and len(p._buf) == need, len(p._buf))
+    data, _cont = p._cb(None, CHUNK, None, 0)
+    check("AudioPlayer 消耗最后一段缓冲", p._primed and len(p._buf) == 0, len(p._buf))
+    data, _cont = p._cb(None, CHUNK, None, 0)
+    check("AudioPlayer 欠载时输出剩余数据并重新预填充",
+          len(data) == need and not p._primed and len(p._buf) == 0 and p.underruns == 1,
+          (p._primed, p.underruns))
+    p._buf = b""
+    for _ in range(3):
+        p.put(tone)
+    p._cb(None, CHUNK, None, 0)
+    check("AudioPlayer 重新预填充成功", p._primed)
+    p.set_buffer_ms(120)
+    check("AudioPlayer 调大缓冲后重新预填充", not p._primed)
+
+    # 本机试听：独立抖动缓冲（不跟麦克风延迟一起压到 20ms），关闭不阻塞事件循环。
+    check("试听缓冲独立下限 140ms", Server._monitor_buffer_ms(SimpleNamespace(settings={"latency_ms": 60})) == 140)
+    check("试听缓冲上限 300ms", Server._monitor_buffer_ms(SimpleNamespace(settings={"latency_ms": 300})) == 300)
+    mp = MonitorPlayer(lambda: None, lambda: None, buffer_ms=140)
+    check("MonitorPlayer 保存试听缓冲", mp._buffer_ms == 140, mp._buffer_ms)
+
+    class _FakePlayer:
+        def __init__(self):
+            self.calls = []
+
+        def stop(self, wait=True):
+            self.calls.append(wait)
+
+    fp = _FakePlayer()
+    mp.player = fp
+    mp.stop(wait=False)
+    check("MonitorPlayer 非阻塞停止", fp.calls == [False] and mp.player is None, fp.calls)
 
     def measure(kbps, frames=100):
         enc = TunableOpusEncoder(kbps=kbps, application="audio")

@@ -1,4 +1,5 @@
 """配置持久化（config.json；源码运行在项目根，冻结后位于 %LOCALAPPDATA%\\DeepLink）"""
+import copy
 import json
 import random
 import threading
@@ -25,6 +26,22 @@ DEFAULTS = {
     "monitor_enabled": False,   # 本机试听（把手机麦克风在本机输出设备播放，测输入是否有效）
     "monitor_target": "auto",   # 试听输出设备（auto=首选真实扬声器/耳机，或输出设备 id）
     "monitor_color": "#00e5ff", # 监控面板（息屏/桌面时钟）文字颜色
+    "monitor_font_size": 36,     # 监控面板字号（px，12-96）
+    "monitor_fields": "cpu,gpu,ram,net,fans,clocks,fps",  # 监控面板显示的数据项（逗号分隔，按顺序）
+    "monitor_layout": "grid",    # grid=网格 / list=单列
+    "monitor_position": "center",  # top / center / bottom
+    "monitor_align": "center",   # left / center / right
+    "monitor_battery_source": "phone",  # 监控面板电量：phone=手机自身 / pc=电脑电池
+    # FPS 显示风格与自定义词（随监控面板；设备个性化方案可单独覆盖）
+    "fps_style": "auto",         # auto=自动 / cruise=巡航 / space=太空 / short=极简 / standby=待机 / custom=自定义
+    "fps_custom_enabled": False,  # 自定义 FPS 文案总开关
+    "fps_custom_no_game_enabled": False,   # 未检测到游戏时使用自定义文案
+    "fps_custom_probing_enabled": False,   # 探测中（无游戏/切换）使用自定义文案
+    "fps_custom_blocked_enabled": False,   # 被系统/权限拦截时使用自定义文案
+    "fps_custom_no_game": "",    # 自定义词，原样保存不翻译（≤24 字）
+    "fps_custom_probing": "",
+    "fps_custom_blocked": "",
+    "fps_custom_active": "",     # 有游戏但暂无 FPS 读数时使用
     "mic_aec": False,           # 手机麦克风回声消除(AEC)：默认关（部分安卓设备开 AEC 后麦克风有滋滋杂音）；需要时手动开
     "latency_ms": 60,
     "opus_kbps": 192,
@@ -33,12 +50,16 @@ DEFAULTS = {
     "cam_width": 1280,
     "cam_height": 720,
     "cam_fps": 30,
-    "status_interval": 1,       # 电脑状态等信息的刷新间隔（秒，1-10）
+    "status_interval": 1,       # 电脑状态等信息的刷新间隔（秒，1-60）
     "float_x": None,
     "float_y": None,
     "device_mode": "multi",     # multi=一对多 / single=一对一（新设备顶掉旧设备）
     "temp_source": "auto",      # 主界面温度读数来源（auto=自动优选，或传感器 id）
     "fan_source": "auto",       # 风扇转速读数来源（auto=全部风扇，或传感器 id）
+    # 每台设备的监控面板个性化方案（最多 5 台；由 server/device_profiles.py 读写，
+    # 不进入 as_dict()，不会随全局设置广播/泄露给其他设备）
+    "device_profiles": {},       # {clientId: {"clientId","name","os","updatedAt","settings":{snake 16 键}}}
+    "device_profile_version": 1,  # 方案结构版本；旧配置（无此键）首次加载时迁移 fps 字段
 }
 
 
@@ -78,11 +99,14 @@ class Settings:
     def __init__(self, path: Path = None):
         self.path = Path(path) if path is not None else CONFIG_FILE
         self._lock = threading.RLock()
-        self.data = dict(DEFAULTS)
+        # 逐键复制默认值：避免多个 Settings 实例共享 DEFAULTS 里的可变对象
+        # （如 device_profiles 的空 dict），也保证测试/多实例互不污染。
+        self.data = {k: copy.deepcopy(v) for k, v in DEFAULTS.items()}
         self.load()
 
     def load(self):
         _migrate_legacy_config(self.path)
+        migrated_profiles = False
         try:
             if self.path.exists():
                 raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
@@ -91,6 +115,23 @@ class Settings:
                         self.data[k] = raw[k]
                 if "mic_aec_ver" in raw:
                     self.data["mic_aec_ver"] = int(raw.get("mic_aec_ver") or 1)
+                # v1.43 迁移：监控面板新增 fps 数据项。旧配置没有 device_profile_version，
+                # 首次加载时给 monitor_fields 补上 fps（监控面板默认显示 FPS），只迁移一次。
+                try:
+                    profile_ver = int(raw.get("device_profile_version") or 0)
+                except Exception:
+                    profile_ver = 0
+                if profile_ver < 1:
+                    fields = self.data.get("monitor_fields")
+                    if isinstance(fields, (list, tuple)):
+                        items = [str(x).strip() for x in fields if str(x).strip()]
+                    else:
+                        items = [x.strip() for x in str(fields or "").split(",") if x.strip()]
+                    if not any(x.lower() == "fps" for x in items):
+                        items.append("fps")
+                    self.data["monitor_fields"] = ",".join(items)
+                    self.data["device_profile_version"] = 1
+                    migrated_profiles = True
         except Exception:
             # 配置损坏/编码异常时保留一份副本，避免用户设置被静默覆盖
             try:
@@ -107,6 +148,8 @@ class Settings:
             self.data["mic_aec"] = False
             self.data["mic_aec_ver"] = 2
             self.save()
+        if migrated_profiles:
+            self.save()
 
     def save(self):
         try:
@@ -121,10 +164,11 @@ class Settings:
     def get(self, key, default=None):
         return self.data.get(key, default)
 
-    def set(self, key, value):
+    def set(self, key, value, save=True):
         with self._lock:
             self.data[key] = value
-        self.save()
+        if save:
+            self.save()
 
     def update(self, mapping):
         with self._lock:
@@ -139,6 +183,13 @@ class Settings:
                 ("latency_ms", "opus_kbps", "speaker_latency_ms", "speaker_kbps",
                  "cam_width", "cam_height", "cam_fps",
                  "port", "device_mode", "temp_source", "fan_source", "monitor_color",
+                 "monitor_font_size", "monitor_fields", "monitor_layout",
+                 "monitor_position", "monitor_align", "monitor_battery_source",
+                 "fps_style", "fps_custom_enabled",
+                 "fps_custom_no_game_enabled", "fps_custom_probing_enabled",
+                 "fps_custom_blocked_enabled",
+                 "fps_custom_no_game", "fps_custom_probing",
+                 "fps_custom_blocked", "fps_custom_active",
                  "public_ip", "pair_code", "randomize_on_start",
                  "autostart", "minimize_to_tray", "disconnect_alert", "language",
                  "status_interval")}

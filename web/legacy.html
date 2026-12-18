@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="format-detection" content="telephone=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#071019">
+<title>DeepLink · 老浏览器版</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="legacy.css?v=1.47">
+</head>
+<body class="no-js">
+<div id="app">
+  <div id="topbar" class="topbar">
+    <div class="brand">
+      <span class="brand-mark">DL</span>
+      <span class="brand-name">DeepLink</span>
+      <span class="brand-tag" data-i18n="brand_tag">老浏览器版</span>
+    </div>
+    <div class="top-right">
+      <span id="hero-batt" class="batt-chip" title="手机电量">电量 —</span>
+      <button type="button" id="btn-lang" class="lang-btn" aria-label="切换语言">EN</button>
+    </div>
+  </div>
+
+  <!-- 启动中 -->
+  <section id="view-boot" class="view active">
+    <div class="card center-card">
+      <div class="logo"><span>DL</span></div>
+      <div class="boot-title" data-i18n="boot_connecting">正在连接电脑…</div>
+      <div class="boot-dots"><i></i><i></i><i></i></div>
+      <div class="muted small" data-i18n="boot_hint">请保持手机与电脑在同一 Wi-Fi</div>
+    </div>
+  </section>
+
+  <!-- 配对 -->
+  <section id="view-pair" class="view">
+    <div class="card pair-card">
+      <div class="logo"><span>DL</span></div>
+      <h1 class="pair-title" data-i18n="pair_title">连接电脑</h1>
+      <p class="pair-desc" data-i18n="pair_desc">输入电脑端 DeepLink 显示的 4 位配对码</p>
+      <form id="pair-form" action="#" method="post" novalidate="novalidate" autocomplete="off">
+        <input id="pair-code" class="code-input" type="tel" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="0000" aria-label="配对码">
+        <button id="pair-submit" class="btn btn-primary btn-block" type="submit" data-i18n="pair_submit">连接</button>
+      </form>
+      <div id="pair-err" class="err" role="alert"></div>
+      <div class="pair-help">
+        <div class="pair-help-title" data-i18n="pair_help_title">如何找到配对码</div>
+        <ol class="steps">
+          <li data-i18n="step1">让手机与电脑连接同一个 Wi-Fi</li>
+          <li data-i18n="step2">在电脑上打开 DeepLink 控制台</li>
+          <li data-i18n="step3">输入页面上显示的 4 位配对码</li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- 离线 -->
+  <section id="view-offline" class="view">
+    <div class="card pair-card">
+      <div class="logo warn"><span>!</span></div>
+      <h1 class="pair-title" data-i18n="off_title">无法连接电脑</h1>
+      <p class="pair-desc" data-i18n="off_desc">请确认电脑端 DeepLink 正在运行，且手机与电脑在同一 Wi-Fi。</p>
+      <div id="offline-err" class="err"></div>
+      <button id="btn-retry" class="btn btn-primary btn-block" type="button" data-i18n="retry">重试</button>
+      <div class="muted small offline-tip" data-i18n="off_tip">页面会自动重试连接</div>
+    </div>
+  </section>
+
+  <!-- 主界面 -->
+  <section id="view-main" class="view">
+    <div id="banner" class="banner" role="status">
+      <span id="banner-text"></span>
+      <button id="banner-btn" class="btn btn-s" type="button" data-i18n="reconnect">重连</button>
+    </div>
+
+    <div id="hero" class="card hero">
+      <div class="hero-line">
+        <span id="conn-dot" class="dot"></span>
+        <span id="conn-text" class="conn-text">连接中…</span>
+        <span id="pc-name" class="pc-name"></span>
+      </div>
+      <div id="hero-dev" class="hero-dev"></div>
+    </div>
+
+    <div id="mon-card" class="card mon-card">
+      <div class="card-head">
+        <div class="card-title" data-i18n="mon_title">性能监控</div>
+        <div class="mon-meta"><span id="mon-date"></span> <span id="mon-ts">--:--:--</span></div>
+        <button id="btn-mon-full" class="btn btn-ghost btn-s" type="button" data-i18n="mon_full" aria-pressed="false">全屏</button>
+        <button id="btn-mon-settings" class="btn btn-ghost btn-s" type="button" data-i18n="mon_adjust">调整</button>
+      </div>
+      <div id="monitor" class="mon-grid">
+        <div class="mon-cell" id="cell-cpu" data-field="cpu">
+          <div class="ml" data-field-label="cpu">CPU 温度</div>
+          <div class="mv" id="mon-cpu">--</div>
+          <div class="ms" id="mon-cpu-sub">--</div>
+        </div>
+        <div class="mon-cell" id="cell-gpu" data-field="gpu">
+          <div class="ml" data-field-label="gpu">GPU 温度</div>
+          <div class="mv" id="mon-gpu">--</div>
+          <div class="ms" id="mon-gpu-sub">--</div>
+        </div>
+        <div class="mon-cell" id="cell-ram" data-field="ram">
+          <div class="ml" data-field-label="ram">内存占用</div>
+          <div class="mv" id="mon-ram">--</div>
+          <div class="ms" id="mon-ram-sub">--</div>
+        </div>
+        <div class="mon-cell" id="cell-net" data-field="net">
+          <div class="ml" data-field-label="net">网络</div>
+          <div class="mv" id="mon-net">--</div>
+          <div class="ms" id="mon-net-sub">--</div>
+        </div>
+        <div class="mon-cell" id="cell-fans" data-field="fans">
+          <div class="ml" data-field-label="fans">风扇</div>
+          <div class="mv" id="mon-fans">--</div>
+          <div class="ms" id="mon-fans-sub">--</div>
+        </div>
+        <div class="mon-cell" id="cell-clocks" data-field="clocks">
+          <div class="ml" data-field-label="clocks">CPU 频率</div>
+          <div class="mv" id="mon-clocks">--</div>
+          <div class="ms" id="mon-clocks-sub">--</div>
+        </div>
+        <div class="mon-cell" id="cell-fps" data-field="fps">
+          <div class="ml" data-field-label="fps">游戏帧率</div>
+          <div class="mv" id="mon-fps">--</div>
+          <div class="ms" id="mon-fps-sub">--</div>
+        </div>
+        <div class="mon-cell" id="cell-batt" data-field="battery">
+          <div class="ml" data-field-label="battery">电量</div>
+          <div class="mv" id="mon-batt">--</div>
+          <div class="ms" id="mon-batt-sub">--</div>
+        </div>
+        <div class="mon-cell" id="cell-uptime" data-field="uptime">
+          <div class="ml" data-field-label="uptime">运行时间</div>
+          <div class="mv" id="mon-uptime">--</div>
+          <div class="ms" id="mon-uptime-sub">--</div>
+        </div>
+      </div>
+      <div id="mon-note" class="mon-note"></div>
+    </div>
+
+    <div id="actions-card" class="card">
+      <div class="card-title" data-i18n="act_title">控制</div>
+
+      <div class="row" id="row-speaker">
+        <div class="row-main">
+          <div class="row-label" data-i18n="speaker">外放</div>
+          <div class="row-sub" id="speaker-state">关闭</div>
+        </div>
+        <div class="row-ctrl">
+          <button type="button" id="btn-speaker" class="switch" aria-pressed="false" aria-label="外放"><span class="knob"></span></button>
+        </div>
+      </div>
+
+      <div class="row" id="row-vol">
+        <div class="row-main">
+          <div class="row-label" data-i18n="volume">音量</div>
+          <div class="row-sub" id="vol-val">80%</div>
+        </div>
+        <div class="row-ctrl vol-ctrl">
+          <input type="range" id="vol" min="0" max="100" step="10" value="80" aria-label="音量">
+        </div>
+      </div>
+
+      <div class="row" id="row-wake">
+        <div class="row-main">
+          <div class="row-label" data-i18n="wake">防休眠</div>
+          <div class="row-sub" id="wake-state">关闭</div>
+        </div>
+        <div class="row-ctrl">
+          <button type="button" id="btn-wake" class="switch" aria-pressed="false" aria-label="防休眠"><span class="knob"></span></button>
+        </div>
+      </div>
+      <div class="row-note" id="wake-hint" data-i18n="wake_hint">iOS 6 没有唤醒锁：开启后会循环播放一段静音视频尽量保持屏幕；若系统接管为全屏视频，返回本页后需要重新开启。</div>
+
+      <div class="row" id="row-blackout">
+        <div class="row-main">
+          <div class="row-label" data-i18n="blackout">黑屏模式</div>
+          <div class="row-sub" data-i18n="blackout_sub">全屏黑屏，可随时退出</div>
+        </div>
+        <div class="row-ctrl">
+          <button type="button" id="btn-blackout" class="btn btn-s" data-i18n="blackout_enter">进入</button>
+        </div>
+      </div>
+
+      <div class="row last" id="row-conn">
+        <div class="row-main">
+          <div class="row-label" data-i18n="conn_row">连接</div>
+          <div class="row-sub" id="conn-sub">—</div>
+        </div>
+        <div class="row-ctrl">
+          <button type="button" id="btn-reconnect" class="btn btn-s btn-ghost" data-i18n="reconnect">重连</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="footer" class="footer" data-i18n="footer">DeepLink · 老浏览器版 · 配对 / 监控 / 外放 / 黑屏 / 防休眠</div>
+  </section>
+
+  <!-- 监控设置面板 -->
+  <div id="sheet" class="sheet" aria-hidden="true">
+    <div id="sheet-panel" class="sheet-panel">
+      <div class="sheet-head">
+        <div class="sheet-title" data-i18n="sheet_title">监控设置</div>
+        <button id="sheet-close" class="btn btn-ghost btn-s" type="button" data-i18n="done">完成</button>
+      </div>
+      <div class="sheet-body">
+        <div class="set-group">
+          <div class="set-title" data-i18n="set_fields">显示字段</div>
+          <div class="chk-grid" id="set-fields">
+            <label class="chk"><input type="checkbox" data-field="cpu"><span>CPU</span></label>
+            <label class="chk"><input type="checkbox" data-field="gpu"><span>GPU</span></label>
+            <label class="chk"><input type="checkbox" data-field="ram"><span data-i18n="f_ram">内存占用</span></label>
+            <label class="chk"><input type="checkbox" data-field="net"><span data-i18n="f_net">网络</span></label>
+            <label class="chk"><input type="checkbox" data-field="fans"><span data-i18n="f_fans">风扇</span></label>
+            <label class="chk"><input type="checkbox" data-field="clocks"><span data-i18n="f_clocks">CPU 频率</span></label>
+            <label class="chk"><input type="checkbox" data-field="fps"><span data-i18n="f_fps">游戏帧率</span></label>
+            <label class="chk"><input type="checkbox" data-field="battery"><span data-i18n="f_batt">电量</span></label>
+            <label class="chk"><input type="checkbox" data-field="uptime"><span data-i18n="f_uptime">运行时间</span></label>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <div class="set-title" data-i18n="set_color">主题色</div>
+          <div class="swatches" id="swatches">
+            <button type="button" class="swatch" data-color="#00e5ff" style="background:#00e5ff" aria-label="#00e5ff"></button>
+            <button type="button" class="swatch" data-color="#7dff9b" style="background:#7dff9b" aria-label="#7dff9b"></button>
+            <button type="button" class="swatch" data-color="#ffd166" style="background:#ffd166" aria-label="#ffd166"></button>
+            <button type="button" class="swatch" data-color="#ff8fb8" style="background:#ff8fb8" aria-label="#ff8fb8"></button>
+            <button type="button" class="swatch" data-color="#b9a7ff" style="background:#b9a7ff" aria-label="#b9a7ff"></button>
+            <button type="button" class="swatch" data-color="#f2f7ff" style="background:#f2f7ff" aria-label="#f2f7ff"></button>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <div class="set-title" data-i18n="set_font">字号</div>
+          <div class="seg" id="seg-font">
+            <button type="button" class="seg-btn" data-font="28" data-i18n="small">小</button>
+            <button type="button" class="seg-btn" data-font="36" data-i18n="medium">中</button>
+            <button type="button" class="seg-btn" data-font="44" data-i18n="large">大</button>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <div class="set-title" data-i18n="set_layout">布局</div>
+          <div class="seg" id="seg-layout">
+            <button type="button" class="seg-btn" data-layout="grid" data-i18n="grid">网格</button>
+            <button type="button" class="seg-btn" data-layout="list" data-i18n="list">列表</button>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <div class="set-title" data-i18n="set_pos">位置</div>
+          <div class="seg" id="seg-pos">
+            <button type="button" class="seg-btn" data-pos="top" data-i18n="pos_top">上</button>
+            <button type="button" class="seg-btn" data-pos="center" data-i18n="pos_center">中</button>
+            <button type="button" class="seg-btn" data-pos="bottom" data-i18n="pos_bottom">下</button>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <div class="set-title" data-i18n="set_align">对齐</div>
+          <div class="seg" id="seg-align">
+            <button type="button" class="seg-btn" data-align="left" data-i18n="align_left">左</button>
+            <button type="button" class="seg-btn" data-align="center" data-i18n="align_center">中</button>
+            <button type="button" class="seg-btn" data-align="right" data-i18n="align_right">右</button>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <div class="set-title" data-i18n="set_batt">电量来源</div>
+          <div class="seg" id="seg-batt">
+            <button type="button" class="seg-btn" data-batt="phone" data-i18n="batt_phone">手机</button>
+            <button type="button" class="seg-btn" data-batt="pc" data-i18n="batt_pc">电脑</button>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <div class="set-title" data-i18n="set_fps">FPS 风格</div>
+          <select id="set-fps-style" class="select">
+            <option value="auto" data-i18n="fps_auto">自动（英文固定词）</option>
+            <option value="standby" data-i18n="fps_standby">待机（英文固定词）</option>
+            <option value="cruise" data-i18n="fps_cruise">巡航</option>
+            <option value="space" data-i18n="fps_space">深空</option>
+            <option value="short" data-i18n="fps_short">简短</option>
+            <option value="custom" data-i18n="fps_custom">自定义</option>
+          </select>
+          <div id="fps-custom" class="fps-custom">
+            <label class="chk"><input type="checkbox" id="set-fps-custom-enabled"><span data-i18n="set_fps_enabled">启用自定义词</span></label>
+            <div class="fps-row">
+              <label class="chk"><input type="checkbox" id="set-fps-nogame-enabled"><span data-i18n="fps_no_game">待机</span></label>
+              <input type="text" id="set-fps-nogame" class="txt" maxlength="24" autocomplete="off">
+            </div>
+            <div class="fps-row">
+              <label class="chk"><input type="checkbox" id="set-fps-probing-enabled"><span data-i18n="fps_probing">探测</span></label>
+              <input type="text" id="set-fps-probing" class="txt" maxlength="24" autocomplete="off">
+            </div>
+            <div class="fps-row">
+              <label class="chk"><input type="checkbox" id="set-fps-blocked-enabled"><span data-i18n="fps_blocked">拦截</span></label>
+              <input type="text" id="set-fps-blocked" class="txt" maxlength="24" autocomplete="off">
+            </div>
+            <div class="fps-row">
+              <label class="chk"><input type="checkbox" id="set-fps-active-enabled"><span data-i18n="fps_active">运行中后缀</span></label>
+              <input type="text" id="set-fps-active" class="txt" maxlength="24" autocomplete="off">
+            </div>
+          </div>
+        </div>
+
+        <div id="sheet-msg" class="sheet-msg"></div>
+      </div>
+      <div class="sheet-foot">
+        <button id="sheet-save" class="btn btn-primary btn-block" type="button" data-i18n="save">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 黑屏模式 -->
+  <div id="blackout" class="blackout" aria-hidden="true">
+    <div id="bo-clock" class="bo-clock">--:--</div>
+    <div id="bo-ui" class="bo-ui">
+      <div class="bo-hint" data-i18n="bo_hint">点击屏幕可显示退出按钮</div>
+      <button type="button" id="bo-exit" class="btn bo-exit" data-i18n="bo_exit">退出黑屏</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status"></div>
+</div>
+
+<!-- 防休眠：极小的静音循环视频（无音轨）。默认隐藏在角落、不自动播放，用户点开关后才 play()。 -->
+<video id="wake-video" class="wake-video" muted="muted" loop="loop" playsinline="playsinline" webkit-playsinline="webkit-playsinline" preload="auto" poster="legacy-media/keepawake-poster.png" aria-hidden="true">
+  <source src="legacy-media/keepawake.mp4" type="video/mp4">
+  <source src="legacy-media/keepawake.webm" type="video/webm">
+</video>
+
+<script src="legacy-i18n.js?v=1.47"></script>
+<script src="legacy.js?v=1.47"></script>
+</body>
+</html>

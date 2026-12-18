@@ -118,7 +118,9 @@ class BroadcastAudioTrack(MediaStreamTrack):
                     break
                 except asyncio.TimeoutError:
                     continue
-        x = numpy.asarray(buf, dtype=numpy.float32)              # (samples, 2)
+        x = numpy.asarray(buf, dtype=numpy.float32)              # (samples, 2) 或交错一维
+        if x.ndim == 1:
+            x = x[:(x.size // 2) * 2].reshape(-1, 2)
         pcm = (numpy.clip(x, -1.0, 1.0) * 32767.0).astype(numpy.int16)
         frame = make_audio_frame(pcm, self._ts, self._sr)
         self._ts += pcm.shape[0]

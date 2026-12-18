@@ -11,7 +11,10 @@ import datetime
 import ipaddress
 import json
 import logging
+import os
 import ssl
+import subprocess
+import sys
 
 from server.paths import DATA_DIR
 
@@ -82,8 +85,56 @@ def ensure_cert(ips):
     return CERT_FILE, KEY_FILE
 
 
+def _cert_current(wanted):
+    """证书与元数据是否已覆盖 wanted（不加载 cryptography）"""
+    if not (CERT_FILE.exists() and KEY_FILE.exists()):
+        return False
+    try:
+        meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+        return set(wanted) <= set(meta.get("sans", []))
+    except Exception:
+        return False
+
+
+def _cert_worker_command():
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--cert-worker"]
+    main_py = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")
+    return [sys.executable, main_py, "--cert-worker"]
+
+
+def _generate_cert_in_subprocess(ips):
+    """在短命子进程里签发证书，避免主进程常驻加载 cryptography（约 15MB）。"""
+    env = os.environ.copy()
+    env["DEEPLINK_CERT_IPS"] = json.dumps(list(ips or []), ensure_ascii=False)
+    subprocess.run(
+        _cert_worker_command(), env=env, cwd=str(DATA_DIR.parent),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        check=True)
+
+
+def run_cert_worker():
+    """--cert-worker 入口：生成/续签自签证书，成功后退出。"""
+    try:
+        ips = json.loads(os.environ.get("DEEPLINK_CERT_IPS") or "[]")
+    except Exception:
+        ips = []
+    ensure_cert(ips)
+    return 0
+
+
 def ensure_ssl_context(ips):
     """返回可用的 SSLContext（证书缺失/IP 变化时自动重签）"""
+    wanted = _san_names(ips)
+    if not _cert_current(wanted):
+        try:
+            _generate_cert_in_subprocess(ips)
+        except Exception as e:  # 子进程失败则退回进程内签发，不丢 HTTPS
+            log.warning("子进程签发证书失败，改为进程内签发: %s", e)
+            ensure_cert(ips)
     cert, key = ensure_cert(ips)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(cert), str(key))

@@ -27,7 +27,7 @@ from pathlib import Path
 
 HELPER_STATUS_NAME = "sensor-helper.json"
 HELPER_LOG_NAME = "sensor-helper.log"
-HELPER_INTERVAL = 2.0
+HELPER_INTERVAL = 1.0
 HELPER_MAX_AGE = 15.0
 HELPER_MUTEX_NAME = "Local\\DeepLink_SensorHelper"
 HELPER_ALLOW_UNELEVATED_ENV = "DEEPLINK_SENSOR_HELPER_ALLOW_UNELEVATED"
@@ -203,15 +203,68 @@ def _sanitize_sources(items, value_key, with_kind=False):
     return result
 
 
-def _build_payload(collector):
-    lh = collector._read_lhw()
+def _fps_payload(fps):
+    """取 FPS 快照；采集器缺失或异常时回退到 no_game，绝不影响助手状态写入。"""
+    if fps is not None:
+        try:
+            sample = fps.snapshot()
+            if isinstance(sample, dict):
+                return sample
+        except Exception:
+            log.debug("读取 FPS 快照失败", exc_info=True)
+    try:
+        from .fps_collector import default_sample
+        return default_sample()
+    except Exception:
+        return {"state": "no_game", "fps": None, "game": None,
+                "source": "presentmon", "detail": None}
+
+
+def _start_fps_collector():
+    """创建并启动 FPS 采集器；任何失败只记日志，不影响传感器助手。"""
+    try:
+        from .fps_collector import FpsCollector
+        collector = FpsCollector()
+        collector.start()
+        return collector
+    except Exception as exc:
+        log.warning("FPS 采集器初始化失败（不影响传感器采集）: %s", exc)
+        return None
+
+
+def _build_payload(collector, fps=None):
+    """从完整状态采集器生成助手文件。
+
+    - temps/fans 保持旧格式（rpm/value），兼容旧版主进程；
+    - status/sensors 是新版完整状态，主进程可直接使用而无需再启动状态子进程；
+    - status["fps"] 是游戏帧率快照（固定 schema，见 fps_collector 模块）；
+      fps 未启动/失败时写 no_game 样本，保证字段始终存在。
+    """
+    status = collector.snapshot()
+    if isinstance(status, dict):
+        status = dict(status)
+    else:
+        status = {}
+    status["fps"] = _fps_payload(fps)
+    sensors = collector.sensors()
+    temp_sources = sensors.get("tempSources") or []
+    fan_raw = sensors.get("fanSources") or []
+    fans = [{"id": item.get("id"), "name": item.get("name"),
+             "rpm": item.get("value")} for item in fan_raw if isinstance(item, dict)]
     return {
         "ok": True,
         "elevated": _is_elevated(),
         "pid": os.getpid(),
         "ts": time.time(),
-        "fans": _sanitize_sources(lh.get("fans"), "rpm"),
-        "temps": _sanitize_sources(lh.get("temps"), "value", with_kind=True),
+        "fans": fans,
+        "temps": temp_sources,
+        "status": status,
+        "sensors": {
+            "tempSources": temp_sources,
+            "fanSources": fan_raw,
+            "acpiOk": bool(sensors.get("acpiOk")),
+            "current": sensors.get("current") or {},
+        },
     }
 
 
@@ -254,42 +307,61 @@ def run_sensor_helper():
         log.error("无法获取传感器助手互斥锁: %s", err)
         return 1
     collector = None
+    fps = None
     try:
         from .paths import LIB_DIR
         from .status import StatusCollector
 
-        collector = StatusCollector(str(LIB_DIR), interval=HELPER_INTERVAL)
+        # 助手直接运行完整的状态采集线程（psutil + LHM + ACPI），把完整快照
+        # 写入状态文件；主进程读取后无需再启动 --status-worker。
+        collector = StatusCollector(str(LIB_DIR), interval=HELPER_INTERVAL,
+                                    use_helper=False)
+        collector.start()
+        # 复用已提权的助手进程采集当前游戏 FPS（PresentMon/ETW），不新增常驻服务；
+        # 只在检测到当前游戏时才启动 PresentMon，空闲时仅一个极轻量轮询线程。
+        fps = _start_fps_collector()
         log.info("传感器助手启动 pid=%s elevated=%s interval=%.1fs",
                  os.getpid(), _is_elevated(), HELPER_INTERVAL)
-        next_init = 0.0
+        # 等第一轮真实采集完成，避免主进程读到空的初始快照。
+        initial_ts = collector.snapshot().get("ts")
+        wait_until = time.monotonic() + 20.0
+        while collector.is_alive() and time.monotonic() < wait_until:
+            snap = collector.snapshot()
+            if snap.get("ts") != initial_ts:
+                break
+            time.sleep(0.1)
+        last_ts = object()
         while True:
-            now = time.monotonic()
-            if not collector._lhw_ok and now >= next_init:
-                collector._init_lhw()
-                next_init = time.monotonic() + (30.0 if not collector._lhw_ok else 0.0)
-            if collector._lhw_ok:
+            snap = collector.snapshot()
+            ts = snap.get("ts")
+            if ts != last_ts:
+                last_ts = ts
                 try:
-                    payload = _build_payload(collector)
+                    payload = _build_payload(collector, fps)
                     payload["ts"] = time.time()
                 except Exception as e:
                     log.warning("读取传感器失败: %s", e)
                     payload = {"ok": False, "elevated": _is_elevated(),
                                "pid": os.getpid(), "ts": time.time(),
                                "error": str(e)}
-            else:
-                payload = {"ok": False, "elevated": _is_elevated(),
-                           "pid": os.getpid(), "ts": time.time(),
-                           "error": collector._lhw_err or "LHM 不可用"}
-            if not _write_status(status_path, payload):
-                log.warning("无法写入传感器状态文件: %s", status_path)
-            time.sleep(max(1.0, HELPER_INTERVAL))
+                if not _write_status(status_path, payload):
+                    log.warning("无法写入传感器状态文件: %s", status_path)
+            if not collector.is_alive():
+                log.error("状态采集线程已退出，传感器助手停止")
+                break
+            time.sleep(0.25)
     except KeyboardInterrupt:
         log.info("传感器助手收到退出信号")
         return 0
     finally:
-        if collector is not None and collector._lhw is not None:
+        if fps is not None:
             try:
-                collector._lhw.Close()
+                fps.close()
+            except Exception:
+                log.debug("关闭 FPS 采集器失败", exc_info=True)
+        if collector is not None:
+            try:
+                collector.stop()
             except Exception:
                 pass
         _close_handle(handle)

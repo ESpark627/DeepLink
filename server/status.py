@@ -15,6 +15,7 @@ import time
 
 import psutil
 
+from .sensor_select import pick_fans, pick_temp
 from .sensor_helper import merge_sensor_sources, read_status as read_helper_status
 
 log = logging.getLogger("deeplink.status")
@@ -56,11 +57,13 @@ def pick_gpu_load(loads):
 
 
 class StatusCollector(threading.Thread):
-    def __init__(self, lib_dir, interval=1.0, settings_provider=None):
+    def __init__(self, lib_dir, interval=1.0, settings_provider=None,
+                 use_helper=True):
         super().__init__(daemon=True, name="status")
         self.interval = interval
         self.lib_dir = str(lib_dir)
         self.settings_provider = settings_provider
+        self.use_helper = bool(use_helper)
         self._lock = threading.Lock()
         self._data = self._empty()
         self._sensors = {"temp": [], "fan": [], "acpiOk": None}
@@ -68,6 +71,8 @@ class StatusCollector(threading.Thread):
         self._lhw = None
         self._lhw_ok = False
         self._lhw_err = None
+        self._lhw_retry_allowed = True
+        self._lhw_skipped_for_helper = False
         self._cpu_freq = None
         self._gpu_load = None
         self._stop_event = threading.Event()
@@ -117,8 +122,23 @@ class StatusCollector(threading.Thread):
         if os.environ.get("DEEPLINK_DISABLE_LHM") == "1":
             self._lhw_ok = False
             self._lhw_err = "硬件传感器已禁用 (DEEPLINK_DISABLE_LHM=1)"
+            self._lhw_retry_allowed = False
             log.info("%s", self._lhw_err)
             return
+        if self.use_helper:
+            try:
+                helper = read_helper_status()
+            except Exception:
+                helper = None
+            if isinstance(helper, dict) and isinstance(helper.get("status"), dict):
+                self._lhw_ok = False
+                self._lhw_skipped_for_helper = True
+                if not self._lhw_err:
+                    log.info("提权传感器助手已提供完整状态，跳过本机 LibreHardwareMonitor")
+                self._lhw_err = "使用提权传感器助手的完整状态"
+                self._lhw_retry_allowed = True
+                return
+        self._lhw_skipped_for_helper = False
         try:
             from .dotnet import init_clr, add_shims
 
@@ -264,6 +284,7 @@ class StatusCollector(threading.Thread):
             self._gpu_load = None
             log.debug("Windows GPU 负载回退不可用: %s", e)
         first = True
+        next_lhw_retry = time.monotonic() + 30.0
         try:
             while not self._stop_event.is_set():
                 t0 = time.time()
@@ -273,6 +294,12 @@ class StatusCollector(threading.Thread):
                 except Exception as e:
                     log.debug("状态采集异常: %s", e)
                 dt = time.time() - t0
+                if (not self._lhw_ok and self._lhw_retry_allowed
+                        and not self._stop_event.is_set()
+                        and time.monotonic() >= next_lhw_retry):
+                    self._init_lhw()
+                    next_lhw_retry = time.monotonic() + (
+                        0.0 if self._lhw_ok else 30.0)
                 self._stop_event.wait(max(0.1, self.interval - dt))
         finally:
             if self._gpu_load is not None:
@@ -363,10 +390,24 @@ class StatusCollector(threading.Thread):
 
         # 可选的提权传感器助手（CPU/主板风扇等只读传感器）
         helper_data = None
-        try:
-            helper_data = read_helper_status()
-        except Exception as e:
-            log.debug("读取传感器助手状态失败: %s", e)
+        if self.use_helper:
+            try:
+                helper_data = read_helper_status()
+            except Exception as e:
+                log.debug("读取传感器助手状态失败: %s", e)
+            if (isinstance(helper_data, dict)
+                    and isinstance(helper_data.get("status"), dict)
+                    and self._lhw is not None):
+                # 助手已能提供完整状态，本子进程不再保留第二份 LHM。
+                lhw, self._lhw = self._lhw, None
+                try:
+                    lhw.Close()
+                except Exception:
+                    pass
+                self._lhw_ok = False
+                self._lhw_err = "使用提权传感器助手的完整状态"
+                self._lhw_skipped_for_helper = True
+                log.info("提权传感器助手已提供完整状态，已释放本机 LibreHardwareMonitor")
         helper_active = bool(helper_data)
         if helper_active != self._helper_active:
             if helper_active:
@@ -415,43 +456,11 @@ class StatusCollector(threading.Thread):
             self._data = data
 
     def _pick_temp(self, sources, sel):
-        """按选择挑温度源。auto 优先级: CPU Package > Core Max > ACPI > GPU 核心 > GPU 热点 > 任意有值。"""
-        have = [s for s in sources if s.get("value") is not None]
-        if sel != "auto":
-            for s in have:
-                if s["id"] == sel:
-                    return {"id": s["id"], "name": s["name"], "value": round(s["value"], 1)}
-            return None
-        if not have:
-            return None
-
-        def find(*keys):
-            for s in have:
-                low = f"{s['name']} {s['kind']}".lower()
-                if any(k in low for k in keys):
-                    return s
-            return None
-
-        for keys in (("cpu package",), ("core max", "core average", "cpu"),
-                     ("acpi",), ("gpu core",), ("hot spot", "hotspot"),
-                     ("core #1", "core#1")):
-            s = find(*keys)
-            if s:
-                break
-        else:
-            s = have[0]
-        return {"id": s["id"], "name": s["name"], "value": round(s["value"], 1)}
+        """按选择挑温度源（规则在 sensor_select，便于主进程共用）。"""
+        return pick_temp(sources, sel)
 
     def _pick_fans(self, sources, sel):
-        if sel == "auto":
-            return [{"name": s["name"], "rpm": int(round(s["rpm"]))}
-                    for s in sources if s.get("rpm") is not None]
-        for s in sources:
-            if s["id"] == sel:
-                if s.get("rpm") is None:
-                    return [{"name": s["name"], "rpm": None}]
-                return [{"name": s["name"], "rpm": int(round(s["rpm"]))}]
-        return []
+        return pick_fans(sources, sel)
 
     def sensors(self):
         """传感器源清单（/api/sensors 用）"""

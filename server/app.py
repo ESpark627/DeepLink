@@ -13,10 +13,12 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
 from . import __version__
+from . import device_profiles as _dp
 from .instance import current_id as _instance_id
 from .legacy import LegacyPeer
 from .ports import pick_free_port, port_problem, random_free_port, safe_port
@@ -27,7 +29,8 @@ log = logging.getLogger("deeplink.server")
 TUNABLES = ("latency_ms", "opus_kbps", "speaker_latency_ms", "speaker_kbps",
             "cam_width", "cam_height", "cam_fps",
             "port", "device_mode", "temp_source", "fan_source", "mic_aec",
-            "monitor_color")
+            "monitor_color", "monitor_font_size", "monitor_fields",
+            "monitor_layout", "monitor_position", "monitor_align")
 # 蛇形存储键 → 前端驼峰键（对外载荷统一驼峰，POST 两者都认）
 SETTINGS_CAMEL = {
     "latency_ms": "latencyMs", "opus_kbps": "opusKbps",
@@ -37,6 +40,21 @@ SETTINGS_CAMEL = {
     "device_mode": "deviceMode", "temp_source": "tempSource",
     "fan_source": "fanSource", "mic_aec": "micAec",
     "monitor_color": "monitorColor",
+    "monitor_font_size": "monitorFontSize",
+    "monitor_fields": "monitorFields",
+    "monitor_layout": "monitorLayout",
+    "monitor_position": "monitorPosition",
+    "monitor_align": "monitorAlign",
+    "monitor_battery_source": "monitorBatterySource",
+    "fps_style": "fpsStyle",
+    "fps_custom_enabled": "fpsCustomEnabled",
+    "fps_custom_no_game_enabled": "fpsCustomNoGameEnabled",
+    "fps_custom_probing_enabled": "fpsCustomProbingEnabled",
+    "fps_custom_blocked_enabled": "fpsCustomBlockedEnabled",
+    "fps_custom_no_game": "fpsCustomNoGame",
+    "fps_custom_probing": "fpsCustomProbing",
+    "fps_custom_blocked": "fpsCustomBlocked",
+    "fps_custom_active": "fpsCustomActive",
     "public_ip": "publicIp", "pair_code": "pairCode",
     "randomize_on_start": "randomizeOnStart",
     "autostart": "autostart", "minimize_to_tray": "minimizeToTray",
@@ -47,7 +65,8 @@ SETTINGS_CAMEL = {
 SESSION_IDLE = 30 * 24 * 3600
 PAIR_FAIL_WINDOW = 300.0
 PAIR_FAIL_MAX = 8
-STREAM_PATHS = {"/ws", "/api/cam/stream", "/api/device/events"}
+STREAM_PATHS = {"/ws", "/api/cam/stream", "/api/device/events",
+                "/api/audio/stream", "/api/audio/pcm"}
 LEGACY_POLL_IDLE = 20.0
 LEGACY_POLL_MAX_MESSAGES = 50
 LEGACY_KICKED_TTL = 120.0
@@ -55,7 +74,7 @@ DISCONNECT_ALERT_COOLDOWN = 30.0
 FULL_STATE_LEASE = 8.0       # 显式 full 状态请求的租约，浏览器持续轮询续期
 IDLE_RECYCLE_DELAY = 12.0    # 重型库加载过、且所有功能关闭后多久回收进程
 STATUS_INTERVAL_MIN = 1
-STATUS_INTERVAL_MAX = 10
+STATUS_INTERVAL_MAX = 60
 STATUS_INTERVAL_DEFAULT = 1
 STATUS_PUSH_TICK = 0.5        # 状态推送循环的维护粒度（实际发送仍按 status_interval）
 
@@ -81,28 +100,56 @@ def _status_interval_seconds(settings):
     return float(max(STATUS_INTERVAL_MIN, min(STATUS_INTERVAL_MAX, v)))
 
 
-def lan_ips():
-    ips = set()
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ips.add(info[4][0])
-    except Exception:
-        pass
+def _default_route_ipv4():
+    """默认路由对应的 IPv4；没有可用地址时返回空字符串。"""
+    s = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
-        ips.add(s.getsockname()[0])
-        s.close()
+        ip = s.getsockname()[0]
+        if ip and ip != "127.0.0.1":
+            return ip
     except Exception:
         pass
-    ips.discard("127.0.0.1")
-    return sorted(ips)
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return ""
+
+
+def _hostname_ipv4s():
+    """主机名解析出的 IPv4 集合（排除回环），用于没有默认路由时的回退。"""
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and ip != "127.0.0.1":
+                ips.add(ip)
+    except Exception:
+        pass
+    return ips
+
+
+def lan_ips():
+    """当前对外展示/随机使用的 IPv4 地址。
+
+    优先只返回默认路由网卡上的地址，避免把 VMware/Hyper-V/VPN 等没有
+    默认路由的虚拟网卡地址当作手机访问地址。若系统暂时拿不到默认路由，
+    则回退到主机名解析出的非回环 IPv4，保持旧版本的基本行为。
+    """
+    primary = _default_route_ipv4()
+    if primary:
+        return [primary]
+    return sorted(_hostname_ipv4s())
 
 
 def advertised_ips(settings):
     """当前对外展示/二维码使用的局域网 IP 列表。
 
-    用户可在高级设置中固定一个对外 IP；该 IP 不在当前网卡地址中时自动回退到全部地址。
+    用户可在高级设置中固定一个对外 IP；该 IP 不在当前可用地址中时自动回退到当前地址列表。
     """
     ips = lan_ips()
     chosen = str(settings.get("public_ip") or "auto").strip()
@@ -257,18 +304,26 @@ class MonitorPlayer:
     @property
     def last_error(self):
         p = self.player
-        return p.last_error if p is not None else None
+        if p is None:
+            return None
+        if p.running_target is None:
+            return p.last_error or "没有可用的试听输出设备，请连接或唤醒扬声器/耳机"
+        return p.last_error
 
     def start(self):
         from .audio_devices import AudioPlayer
         with self._lock:
             if self.player is not None:
                 return
-            p = AudioPlayer(self._get_target(), label="monitor",
-                            fallback=self._fallback, buffer_ms=self._buffer_ms)
+            target = self._get_target()
+            p = AudioPlayer(target, label="monitor",
+                            fallback=self._fallback, buffer_ms=self._buffer_ms,
+                            guess_fallback=False, reprime_on_underrun=False)
             self.player = p
             p.start()
-        log.info("本机试听(手机麦克风->本机输出)已开启: %s", self._get_target())
+            if not target:
+                p.last_error = "没有可用的试听输出设备，请连接或唤醒扬声器/耳机"
+        log.info("本机试听(手机麦克风->本机输出)已开启: %s", target)
 
     def set_buffer_ms(self, ms):
         try:
@@ -281,11 +336,11 @@ class MonitorPlayer:
         if p is not None:
             p.set_buffer_ms(ms)
 
-    def stop(self):
+    def stop(self, wait=True):
         with self._lock:
             p, self.player = self.player, None
         if p is not None:
-            p.stop()
+            p.stop(wait=wait)
             log.info("本机试听已关闭")
 
     def restart(self):
@@ -302,20 +357,18 @@ class MonitorPlayer:
 
 class _Runtime:
     """按需创建的重型运行时：音频和传感器。空闲时不加载。"""
-    __slots__ = ("broadcaster", "player", "capture", "status",
-                 "mix", "monitor")
+    __slots__ = ("broadcaster", "player", "capture", "mix", "monitor")
 
     def __init__(self, broadcaster=None, player=None, capture=None,
-                 status=None, mix=None, monitor=None):
+                 mix=None, monitor=None):
         self.broadcaster = broadcaster
         self.player = player
         self.capture = capture
-        self.status = status
         self.mix = mix
         self.monitor = monitor
 
     def stop(self):
-        for name in ("monitor", "mix", "player", "capture", "status"):
+        for name in ("monitor", "mix", "player", "capture"):
             component = getattr(self, name, None)
             if component is None:
                 continue
@@ -331,6 +384,7 @@ class Server:
         self.root = Path(root) if root else LIB_DIR.parent
         self._lib_dir = LIB_DIR
         self.settings = Settings()
+        self.device_profiles = _dp.init(self.settings)
         self.devices = {}
         self._runtime_lock = threading.RLock()
         self._runtime = None
@@ -350,7 +404,16 @@ class Server:
         self._server_tag = secrets.token_hex(4)
         self._alert_handler = None
         self._shutting_down = False
-        self._legacy_full_hold = False
+        self._status_client = None
+        self._audio_enum_cache = None   # (monotonic, outputs, inputs)
+        self._audio_refresh_lock = threading.Lock()
+        self._audio_refreshing = False
+        self._audio_refresh_pending = False
+        self._audio_watch_stop = threading.Event()
+        self._audio_watch_thread = None
+        self._audio_device_sig = None
+        self._audio_stream_clients = 0
+        self._audio_tokens = {}
         self._explicit_full_until = 0.0
         self._heavy_used = False
         self._reclaim_handler = None
@@ -467,13 +530,6 @@ class Server:
         self._init_loopback()
         return LoopbackCapture(broadcaster, self._loopback_target)
 
-    def _make_status(self):
-        from .status import StatusCollector
-        return StatusCollector(
-            self._lib_dir, settings_provider=lambda: (
-                self.settings.get("temp_source"),
-                self.settings.get("fan_source")))
-
     def _make_mix(self, broadcaster):
         return MixPlayer(broadcaster,
                          lambda: self.settings.get("mic_target"))
@@ -482,7 +538,15 @@ class Server:
         from .audio_devices import monitor_output_id
         return MonitorPlayer(self._monitor_target,
                              lambda: monitor_output_id(),
-                             buffer_ms=self.settings.get("latency_ms", 60))
+                             buffer_ms=self._monitor_buffer_ms())
+
+    def _monitor_buffer_ms(self):
+        """试听独立于麦克风输出延迟：至少 140ms 抖动缓冲，避免一有调度抖动就断续。"""
+        try:
+            ms = int(self.settings.get("latency_ms", 60) or 60)
+        except Exception:
+            ms = 60
+        return max(140, min(300, ms + 80))
 
     def ensure_broadcaster(self):
         with self._runtime_lock:
@@ -494,6 +558,8 @@ class Server:
 
     def ensure_player(self):
         with self._runtime_lock:
+            if self._audio_refreshing:
+                return None
             rt = self._ensure_container()
             player = rt.player
             if player is not None and not player.is_alive():
@@ -511,6 +577,8 @@ class Server:
 
     def ensure_capture(self):
         with self._runtime_lock:
+            if self._audio_refreshing:
+                return None
             rt = self._ensure_container()
             capture = rt.capture
             if capture is not None and not capture.is_alive():
@@ -527,24 +595,31 @@ class Server:
             return capture
 
     def ensure_status(self):
+        """启动独立的状态采集子进程；主进程不加载 psutil/.NET/LHM。"""
         with self._runtime_lock:
-            rt = self._ensure_container()
-            status = rt.status
-            if status is not None and not status.is_alive():
-                rt.status = status = None
-            if status is None:
-                status = self._make_status()
-                rt.status = status
-                try:
-                    status.start()
-                except Exception:
-                    rt.status = None
-                    raise
-                log.info("状态采集线程已启动")
-            return status
+            if self._shutting_down:
+                raise RuntimeError("DeepLink 正在退出")
+            client = self._status_client
+            if client is None:
+                from .status_client import StatusClient
+                client = StatusClient(
+                    interval=self._status_interval(),
+                    temp_source=self.settings.get("temp_source") or "auto",
+                    fan_source=self.settings.get("fan_source") or "auto")
+                self._status_client = client
+                self._mark_heavy_used()
+                log.info("状态采集已启用（传感器助手或按需子进程）")
+            client.configure(
+                interval=self._status_interval(),
+                temp_source=self.settings.get("temp_source") or "auto",
+                fan_source=self.settings.get("fan_source") or "auto")
+            client.start()
+            return client
 
     def ensure_mix(self):
         with self._runtime_lock:
+            if self._audio_refreshing:
+                return None
             rt = self._ensure_container()
             mix = rt.mix
             if mix is None:
@@ -555,6 +630,8 @@ class Server:
 
     def ensure_monitor(self):
         with self._runtime_lock:
+            if self._audio_refreshing:
+                return None
             rt = self._ensure_container()
             monitor = rt.monitor
             if monitor is None:
@@ -591,12 +668,28 @@ class Server:
                 log.debug("停止环回采集失败", exc_info=True)
 
     def stop_status(self):
-        status = self._take_component("status")
-        if status is not None:
+        with self._runtime_lock:
+            client, self._status_client = self._status_client, None
+        if client is not None:
             try:
-                status.stop()
+                client.stop()
             except Exception:
-                log.debug("停止状态采集失败", exc_info=True)
+                log.debug("停止状态采集子进程失败", exc_info=True)
+
+    def stop_status_async(self):
+        """非阻塞地停止状态采集（子进程退出/管道排空可能耗时数秒，不能卡事件循环）。"""
+        with self._runtime_lock:
+            client, self._status_client = self._status_client, None
+        if client is None:
+            return
+
+        def _stop():
+            try:
+                client.stop()
+            except Exception:
+                log.debug("停止状态采集子进程失败", exc_info=True)
+
+        threading.Thread(target=_stop, name="status-client-stop", daemon=True).start()
 
     def stop_mix(self):
         mix = self._take_component("mix")
@@ -606,11 +699,11 @@ class Server:
             except Exception:
                 log.debug("停止混音失败", exc_info=True)
 
-    def stop_monitor(self):
+    def stop_monitor(self, wait=True):
         monitor = self._take_component("monitor")
         if monitor is not None:
             try:
-                monitor.stop()
+                monitor.stop(wait=wait)
             except Exception:
                 log.debug("停止试听失败", exc_info=True)
 
@@ -621,25 +714,6 @@ class Server:
         self.stop_capture()
         self.stop_status()
 
-    def ensure_runtime(self):
-        """兼容旧的全量行为：启动全部音频/状态组件。"""
-        try:
-            with self._runtime_lock:
-                self._ensure_container()
-                self.ensure_player()
-                self.ensure_capture()
-                self.ensure_status()
-                if self.settings.get("mix_enabled"):
-                    self.ensure_mix()
-                if self.settings.get("monitor_enabled"):
-                    self.ensure_monitor()
-                log.info("音频/状态运行时已就绪")
-                return self._runtime
-        except Exception:
-            log.exception("重型运行时初始化失败")
-            self.stop_runtime_components()
-            raise
-
     def _audio_feature_state(self):
         mic = speaker = False
         for peer in list(self.devices.values()):
@@ -648,12 +722,25 @@ class Server:
                 mic = True
             if features.get("speaker"):
                 speaker = True
+        if getattr(self, "_audio_stream_clients", 0) > 0:
+            speaker = True
         return mic, speaker
 
     def sync_media_lifecycle(self):
         """按设备开关启停麦克风/手机声音链路；状态采集由显式 full 租约管理。"""
-        if self._shutting_down or self._legacy_full_hold:
+        if self._shutting_down:
             return
+        if self._audio_refreshing:
+            # 设备刷新线程持有音频组件，结束后会重新调用本函数
+            return
+        self._sync_audio_runtime()
+        if time.monotonic() < self._explicit_full_until:
+            self.ensure_status()
+        else:
+            self.stop_status_async()
+
+    def _sync_audio_runtime(self):
+        """按当前设备功能与设置启停音频组件（不含状态采集）。"""
         mic, speaker = self._audio_feature_state()
         mix = bool(self.settings.get("mix_enabled"))
         monitor = bool(self.settings.get("monitor_enabled")) and mic
@@ -672,11 +759,92 @@ class Server:
         if monitor:
             self.ensure_monitor()
         else:
-            self.stop_monitor()
-        if time.monotonic() < self._explicit_full_until:
-            self.ensure_status()
-        else:
-            self.stop_status()
+            # 不在事件循环里 join 音频线程：停止由后台线程收尾，避免切换试听时整站卡住。
+            self.stop_monitor(wait=False)
+
+    # ---------- 音频设备热插拔刷新 ----------
+
+    def _start_audio_watch(self):
+        if self._audio_watch_thread is not None and self._audio_watch_thread.is_alive():
+            return
+        self._audio_watch_stop.clear()
+        self._audio_watch_thread = threading.Thread(
+            target=self._audio_watch_loop, daemon=True, name="audio-watch")
+        self._audio_watch_thread.start()
+
+    def _audio_watch_loop(self):
+        from .audio_devices import active_endpoint_snapshot
+        try:
+            self._audio_device_sig = active_endpoint_snapshot(force=True)
+        except Exception:
+            self._audio_device_sig = None
+        while not self._audio_watch_stop.wait(2.0):
+            try:
+                sig = active_endpoint_snapshot(force=True)
+                self._check_audio_devices_once(sig)
+            except Exception:
+                log.debug("音频设备监听异常", exc_info=True)
+
+    def _check_audio_devices_once(self, sig):
+        if sig is None:
+            return
+        if self._audio_device_sig is None:
+            self._audio_device_sig = sig
+            return
+        if sig != self._audio_device_sig:
+            self._audio_device_sig = sig
+            self._audio_enum_cache = None
+            log.info("检测到音频设备变化，刷新音频设备列表")
+            self.request_audio_refresh("音频设备变化")
+
+    def request_audio_refresh(self, reason=""):
+        if self._shutting_down:
+            return
+        with self._audio_refresh_lock:
+            if self._audio_refresh_pending:
+                return
+            self._audio_refresh_pending = True
+        try:
+            threading.Thread(target=self._audio_refresh_worker, args=(reason,),
+                             daemon=True, name="audio-refresh").start()
+        except Exception:
+            with self._audio_refresh_lock:
+                self._audio_refresh_pending = False
+            raise
+
+    def _audio_refresh_worker(self, reason=""):
+        """停止音频组件→释放 PortAudio 设备缓存→按需重建（不阻塞 HTTP 事件循环）。"""
+        try:
+            if self._shutting_down:
+                return
+            self._audio_refreshing = True
+            components = []
+            with self._runtime_lock:
+                rt = self._runtime
+                if rt is not None:
+                    for name in ("monitor", "mix", "player", "capture"):
+                        comp = getattr(rt, name, None)
+                        if comp is not None:
+                            setattr(rt, name, None)
+                            components.append(comp)
+            for comp in components:
+                try:
+                    comp.stop()
+                except Exception:
+                    log.debug("停止音频组件失败", exc_info=True)
+            from .audio_devices import shutdown_audio
+            shutdown_audio()
+            self._audio_enum_cache = None
+            self._audio_refreshing = False
+            if not self._shutting_down:
+                self.sync_media_lifecycle()
+                log.info("音频设备已刷新 (%s)", reason)
+        except Exception:
+            log.exception("刷新音频设备失败")
+        finally:
+            self._audio_refreshing = False
+            with self._audio_refresh_lock:
+                self._audio_refresh_pending = False
 
     @staticmethod
     def _peer_has_media(peer):
@@ -690,6 +858,12 @@ class Server:
         for target in targets:
             if target is None or getattr(target, "legacy", False):
                 continue
+            sync_pcm = getattr(target, "sync_pcm_audio", None)
+            if callable(sync_pcm):
+                try:
+                    await sync_pcm()
+                except Exception:
+                    log.debug("同步 PCM 音频失败", exc_info=True)
             if self._peer_has_media(target):
                 continue
             closer = getattr(target, "close_pc_if_idle", None)
@@ -719,13 +893,19 @@ class Server:
     def _idle_reclaim_allowed(self):
         if self._reclaim_handler is None or self._shutting_down:
             return False
-        if self._legacy_full_hold or time.monotonic() < self._explicit_full_until:
+        if time.monotonic() < self._explicit_full_until:
             return False
         if not self._heavy_used:
             return False
+        if self._status_client is not None:
+            try:
+                if self._status_client.is_alive():
+                    return False
+            except Exception:
+                pass
         rt = self._runtime
         if rt is not None:
-            for name in ("player", "capture", "status", "mix", "monitor"):
+            for name in ("player", "capture", "mix", "monitor"):
                 if getattr(rt, name, None) is not None:
                     return False
         cam = self._cam
@@ -735,12 +915,12 @@ class Server:
                     return False
             except Exception:
                 return False
-        for peer in list(self.devices.values()):
-            if getattr(peer, "legacy", False):
-                return False
-            features = getattr(peer, "features", None) or {}
-            if features.get("mic") or features.get("speaker") or features.get("cam"):
-                return False
+        # 控制台页面或手机页面仍连着时不能重启进程：否则页面会自动重连、
+        # 重新触发 full/status 采集，形成每 ~20 秒一次的重启循环（试听/音频被反复打断）。
+        if self._observers:
+            return False
+        if self.devices:
+            return False
         return True
 
     def _maybe_reclaim_idle(self):
@@ -899,11 +1079,29 @@ class Server:
     def _pair_note_success(self, remote):
         self._pair_fails.pop(remote, None)
 
+    def _issue_audio_token(self, peer):
+        """给旧页面 <audio> 流发一枚短期令牌，供 HTTP 端口免 cookie 使用。"""
+        tok = secrets.token_urlsafe(18)
+        if len(self._audio_tokens) > 512:
+            self._audio_tokens.clear()
+        self._audio_tokens[tok] = peer.id
+        return tok
+
+    def _audio_token_valid(self, token):
+        token = str(token or "")
+        if not token:
+            return False
+        did = self._audio_tokens.get(token)
+        return bool(did and did in self.devices)
+
     def _make_auth_middleware(self):
         """启用配对时，远程未认证的 /api/* 一律只返回配对提示，不泄露状态。"""
         @web.middleware
         async def _mw(request, handler):
             path = request.path or ""
+            if (path in ("/api/audio/stream", "/api/audio/pcm")
+                    and self._audio_token_valid(request.query.get("token"))):
+                return await handler(request)
             if path.startswith("/api/") and path != "/api/pair":
                 if (not self._is_loopback_request(request)
                         and self.settings.get("pairing_enabled")
@@ -912,6 +1110,76 @@ class Server:
                                              status=401)
             return await handler(request)
         return _mw
+
+    def _make_origin_middleware(self):
+        """拒绝跨站页面对本机服务的状态修改请求（CSRF 防护）。
+
+        浏览器在同一站点发起的 POST/PUT/PATCH/DELETE 会带 Origin；带 Origin
+        且与当前请求主机不一致时拒绝。命令行/测试客户端不带 Origin 时照常放行。
+        """
+        @web.middleware
+        async def _mw(request, handler):
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                origin = request.headers.get("Origin")
+                if origin:
+                    try:
+                        o = urlsplit(origin)
+                        req_host = (request.host or "").strip().lower()
+                        if (o.netloc or "").strip().lower() != req_host:
+                            oh = (o.hostname or "").strip().lower()
+                            if not (self._is_loopback_request(request)
+                                    and oh in ("localhost", "127.0.0.1", "::1")):
+                                return web.json_response(
+                                    {"ok": False, "error": "来源校验失败"}, status=403)
+                    except Exception:
+                        return web.json_response(
+                            {"ok": False, "error": "来源校验失败"}, status=403)
+            return await handler(request)
+        return _mw
+
+    def _schedule_close_stale_sites(self, old_keys, delay=1.5):
+        """端口切换后延迟关闭旧 HTTP/HTTPS 监听，避免旧端口长期残留。"""
+        if not old_keys:
+            return
+        keep = set()
+        try:
+            keep.add((int(self.settings.get("port") or 0), False))
+        except Exception:
+            pass
+        if self.https_port:
+            keep.add((self.https_port, True))
+        stale = [k for k in old_keys if k in self._sites and k not in keep]
+        if not stale:
+            return
+
+        async def _later():
+            await asyncio.sleep(delay)
+            for key in stale:
+                site = self._sites.pop(key, None)
+                if site is None:
+                    continue
+                try:
+                    await site.stop()
+                    log.info("已关闭旧监听 %s:%s", "HTTPS" if key[1] else "HTTP",
+                             key[0])
+                except Exception:
+                    log.debug("关闭旧监听失败: %s", key, exc_info=True)
+
+        try:
+            asyncio.get_running_loop().create_task(_later())
+        except RuntimeError:
+            pass
+
+    def _configure_status_worker(self):
+        client = self._status_client
+        if client is not None:
+            try:
+                client.configure(
+                    interval=self._status_interval(),
+                    temp_source=self.settings.get("temp_source") or "auto",
+                    fan_source=self.settings.get("fan_source") or "auto")
+            except Exception:
+                log.debug("更新状态采集配置失败", exc_info=True)
 
     # ---------- HTTP 多站点热绑定 ----------
 
@@ -1034,13 +1302,50 @@ class Server:
             await obs.send(msg)
 
     async def _broadcast_settings(self):
-        msg = {"type": "settings", "settings": _settings_camel(self.settings)}
+        base = _settings_camel(self.settings)
         for peer in list(self.devices.values()):
             if getattr(peer, "polling", False):
                 continue
-            await peer.send(msg)
+            cid = getattr(peer, "client_id", "")
+            await peer.send({"type": "settings",
+                             "settings": _dp.effective_settings(cid, base)})
         for obs in list(self._observers.values()):
-            await obs.send(msg)
+            await obs.send({"type": "settings", "settings": dict(base)})
+
+    def _bind_device_client(self, peer, raw_client_id, request=None):
+        """把设备 hello/注册里的 clientId 绑定到 peer 与该设备配对会话。"""
+        cid = str(raw_client_id or "")
+        if _dp.is_valid_client_id(cid):
+            peer.client_id = cid
+            _dp.touch(cid)
+            if request is not None:
+                try:
+                    token = request.cookies.get(self._session_cookie_name())
+                    sess = self._sessions.get(token) if token else None
+                    if isinstance(sess, dict):
+                        sess["client_id"] = cid
+                except Exception:
+                    pass
+            return cid
+        peer.client_id = ""
+        return ""
+
+    def _profile_owner_ok(self, request, cid):
+        """本机任意；远程设备只能读写自己会话绑定的 clientId 方案。"""
+        if self._is_loopback_request(request):
+            return True
+        if not self.settings.get("pairing_enabled"):
+            return True
+        sess = self._get_session(request)
+        return bool(sess and str(sess.get("client_id") or "") == str(cid or ""))
+
+    def _welcome_profile_fields(self, cid, base):
+        return {
+            "settings": _dp.effective_settings(cid, base),
+            "monitorProfile": _dp.get(cid) if cid else None,
+            "deviceProfileCount": _dp.count(),
+            "deviceProfilesMax": _dp.MAX_PROFILES,
+        }
 
     def _apply_audio_settings(self):
         """把麦克风播放缓冲即时应用到正在使用的播放器（其余音频参数在下一次协商生效）"""
@@ -1055,7 +1360,7 @@ class Server:
             log.debug("更新麦克风播放缓冲失败: %s", e)
         try:
             if rt.monitor is not None:
-                rt.monitor.set_buffer_ms(ms)
+                rt.monitor.set_buffer_ms(self._monitor_buffer_ms())
         except Exception as e:
             log.debug("更新试听缓冲失败: %s", e)
 
@@ -1063,14 +1368,31 @@ class Server:
         """选播放目标：设置里的设备仍存在就用它，否则重猜（优先 CABLE 虚拟声卡）"""
         from .audio_devices import guess_mic_target, list_outputs, output_ids
         t = self.settings.get("mic_target")
-        outs = output_ids()
+        outputs = list_outputs()
+        outs = {o["id"] for o in outputs}
         if t is None or (outs and t not in outs):
-            newt = guess_mic_target(list_outputs())
+            newt = guess_mic_target(outputs)
             if newt is not None:
                 if t is not None:
                     log.warning("原播放设备 %s 已不存在（声卡变化），改用 %s", t, newt)
                 t = newt
                 self.settings.set("mic_target", t)
+        elif t:
+            cur = next((o for o in outputs if o.get("id") == t), None)
+            name = str((cur or {}).get("name") or "").lower()
+            if cur is not None and "cable" not in name and "vb-audio" not in name:
+                # 手机麦克风要能被 Windows 录音软件采集，必须送到虚拟声卡的
+                # CABLE Input；一些旧配置把目标存成了 Steam/耳机等普通播放设备，
+                # 那种情况下录音软件永远收不到声音。检测到 CABLE 就自动修正。
+                cand = next((o for o in outputs
+                             if "cable" in str(o.get("name") or "").lower()
+                             or "vb-audio" in str(o.get("name") or "").lower()),
+                            None)
+                if cand is not None and cand.get("id") != t:
+                    log.warning("播放目标 %s(%s) 不是虚拟麦克风，自动改用 %s(%s)",
+                                t, name, cand.get("id"), cand.get("name"))
+                    t = cand["id"]
+                    self.settings.set("mic_target", t)
         return t
 
     def _init_loopback(self):
@@ -1115,7 +1437,7 @@ class Server:
             return t
         return monitor_output_id(list_outputs())
 
-    def _echo_info(self, rt=None):
+    def _echo_info(self, rt=None, outs=None, ins=None):
         """回声风险检测: 「手机麦克风→电脑」的播放目标与「电脑声音→手机」的环回采集
         是同一块输出设备时, 手机麦克风的声音会被环回采到、再传回手机 → 平板听到回声。
         典型场景: Windows 默认输出设成 CABLE Input, 环回采集=自动跟随默认输出。
@@ -1128,8 +1450,10 @@ class Server:
         capture = getattr(rt, "capture", None) if rt is not None else None
         monitor = getattr(rt, "monitor", None) if rt is not None else None
         try:
-            outs = list_outputs()
-            ins = list_inputs()
+            if outs is None:
+                outs = list_outputs()
+            if ins is None:
+                ins = list_inputs()
         except Exception:
             return False, "", "", False, ""
         out_by_id = {o["id"]: o["name"] for o in outs}
@@ -1155,15 +1479,21 @@ class Server:
     # ---------- 线程启动/停止 ----------
 
     def start_threads(self):
-        self._legacy_full_hold = True
-        self.ensure_runtime()
+        """兼容旧调用；默认不再预加载任何重型组件（按需启动）。"""
+        return
 
     def stop_threads(self):
+        self._audio_watch_stop.set()
         self.close_camera()
+        self.stop_status()
         with self._runtime_lock:
             rt, self._runtime = self._runtime, None
-        if rt is not None:
-            rt.stop()
+        try:
+            if rt is not None:
+                rt.stop()
+        finally:
+            from .audio_devices import shutdown_audio
+            shutdown_audio()
 
     # ---------- 应用组装 ----------
 
@@ -1171,6 +1501,7 @@ class Server:
         from server.paths import WEB_DIR
         app = web.Application(middlewares=[self._make_redirect_middleware(),
                                            self._make_nocache_middleware(),
+                                           self._make_origin_middleware(),
                                            self._make_auth_middleware()])
         web_dir = WEB_DIR
 
@@ -1197,7 +1528,14 @@ class Server:
         app.router.add_get("/api/sensors", self._h_sensors)
         app.router.add_get("/api/settings", self._h_settings)
         app.router.add_post("/api/settings", self._h_settings_post)
+        app.router.add_get("/api/device-profile", self._h_device_profile_get)
+        app.router.add_post("/api/device-profile", self._h_device_profile_post)
+        app.router.add_get("/api/device-profiles", self._h_device_profiles_list)
+        app.router.add_post("/api/device-profiles/delete", self._h_device_profile_delete)
+        app.router.add_get("/api/audio", self._h_audio)
         app.router.add_post("/api/audio/select", self._h_audio_select)
+        app.router.add_get("/api/audio/stream", self._h_audio_stream)
+        app.router.add_get("/api/audio/pcm", self._h_audio_pcm)
         app.router.add_post("/api/mix", self._h_mix)
         app.router.add_post("/api/monitor", self._h_monitor)
         app.router.add_post("/api/pairing", self._h_pairing)
@@ -1223,42 +1561,17 @@ class Server:
     def _state_payload(self, full=True):
         """状态快照。
 
-        full=False 且运行时尚未加载时不触碰音频/传感器组件，避免一次状态轮询
-        就把数百 MB 的重型依赖拉起来；full=True 保持旧的完整行为。
+        full=False 是轻量快照（status/audio 为 null），不触碰任何重型依赖；
+        full=True 只做一次性的音频设备枚举，不会启动播放器/采集器/状态子进程。
         """
-        rt = self.ensure_runtime() if full else self._runtime
         s = self.settings
         status = None
         audio = None
-        if rt is not None:
-            from .audio_devices import list_inputs, list_outputs
-            capture = getattr(rt, "capture", None)
-            player = getattr(rt, "player", None)
-            mix = getattr(rt, "mix", None)
-            monitor = getattr(rt, "monitor", None)
-            status_obj = getattr(rt, "status", None)
-            echo_risk, echo_loop, echo_mic, monitor_echo, monitor_name = self._echo_info(rt)
-            status = status_obj.snapshot() if status_obj is not None else None
-            audio = {"outputs": list_outputs(), "inputs": list_inputs(),
-                     "micTarget": s.get("mic_target"),
-                     "loopback": s.get("loopback") or "auto",
-                     "loopbackExplicit": bool(s.get("loopback_explicit")),
-                     "loopbackDevice": capture.running_device if capture is not None else None,
-                     "mixEnabled": bool(s.get("mix_enabled")) and bool(mix is not None and mix.running),
-                     "playerError": player.last_error if player is not None else None,
-                     "captureError": capture.last_error if capture is not None else None,
-                     "captureDevice": capture.running_device if capture is not None else None,
-                     "captureLevel": round(float(getattr(capture, "level", 0.0) or 0.0), 3) if capture is not None else 0.0,
-                     "micLevel": round(float(getattr(self, "mic_level", 0.0) or 0.0), 3),
-                     "monitorEnabled": bool(monitor is not None and monitor.running),
-                     "monitorTarget": s.get("monitor_target") or "auto",
-                     "monitorDevice": monitor.target if monitor is not None else None,
-                     "monitorError": monitor.last_error if monitor is not None else None,
-                     "echoRisk": echo_risk,
-                     "echoLoopName": echo_loop,
-                     "echoMicName": echo_mic,
-                     "monitorEcho": monitor_echo,
-                     "monitorName": monitor_name}
+        if full:
+            outs, ins = self._enum_audio()
+            client = self._status_client
+            status = client.snapshot() if client is not None else None
+            audio = self._audio_payload(outs, ins)
         return {
             "server": {"name": s.get("device_name"), "version": __version__,
                        "ips": advertised_ips(s), "allIps": lan_ips(),
@@ -1275,6 +1588,66 @@ class Server:
             "camera": self._camera_payload(),
             "settings": _settings_camel(s),
         }
+
+    def _enum_audio(self, ttl=2.0):
+        """缓存音频设备枚举，避免每个 full 状态请求重复创建 PyAudio。"""
+        now = time.monotonic()
+        cache = self._audio_enum_cache
+        if cache is not None and now - cache[0] < ttl:
+            return cache[1], cache[2]
+        from .audio_devices import list_inputs, list_outputs
+        outs = list_outputs()
+        ins = list_inputs()
+        self._audio_enum_cache = (now, outs, ins)
+        return outs, ins
+
+    def _audio_payload(self, outs=None, ins=None):
+        s = self.settings
+        rt = self._runtime
+        capture = getattr(rt, "capture", None)
+        player = getattr(rt, "player", None)
+        mix = getattr(rt, "mix", None)
+        monitor = getattr(rt, "monitor", None)
+        if outs is None or ins is None:
+            outs, ins = self._enum_audio()
+        echo_risk, echo_loop, echo_mic, monitor_echo, monitor_name = \
+            self._echo_info(rt, outs=outs, ins=ins)
+        monitor_warning = None
+        try:
+            from .audio_devices import is_display_audio, monitor_output_id
+            if monitor is not None and monitor.running:
+                mon_id = monitor.target
+            else:
+                mon_id = s.get("monitor_target") or "auto"
+            if mon_id == "auto" or not any(o["id"] == mon_id for o in outs):
+                mon_id = monitor_output_id(outs)
+            mon_sel = next((o["name"] for o in outs if o["id"] == mon_id), "")
+            if mon_sel and is_display_audio(mon_sel):
+                monitor_warning = ("当前试听设备是显示器音频：显示器没有内置音箱或没接耳机时听不到声音，"
+                                   "请给显示器接耳机/音箱或换一个输出设备")
+        except Exception:
+            pass
+        return {"outputs": outs, "inputs": ins,
+                "micTarget": s.get("mic_target"),
+                "loopback": s.get("loopback") or "auto",
+                "loopbackExplicit": bool(s.get("loopback_explicit")),
+                "loopbackDevice": capture.running_device if capture is not None else None,
+                "mixEnabled": bool(s.get("mix_enabled")) and bool(mix is not None and mix.running),
+                "playerError": player.last_error if player is not None else None,
+                "captureError": capture.last_error if capture is not None else None,
+                "captureDevice": capture.running_device if capture is not None else None,
+                "captureLevel": round(float(getattr(capture, "level", 0.0) or 0.0), 3) if capture is not None else 0.0,
+                "micLevel": round(float(getattr(self, "mic_level", 0.0) or 0.0), 3),
+                "monitorEnabled": bool(monitor is not None and monitor.running),
+                "monitorTarget": s.get("monitor_target") or "auto",
+                "monitorDevice": monitor.target if monitor is not None else None,
+                "monitorError": monitor.last_error if monitor is not None else None,
+                "echoRisk": echo_risk,
+                "echoLoopName": echo_loop,
+                "echoMicName": echo_mic,
+                "monitorEcho": monitor_echo,
+                "monitorName": monitor_name,
+                "monitorWarning": monitor_warning}
 
     def _camera_payload(self):
         cam_obj = self._cam
@@ -1293,13 +1666,11 @@ class Server:
         light = _query_flag(request, "light")
         if explicit_full:
             self.touch_full_state()
-            if not self._legacy_full_hold:
-                self.sync_media_lifecycle()
-            return web.json_response(self._state_payload(full=self._legacy_full_hold))
+            self.sync_media_lifecycle()
+            return web.json_response(self._state_payload(full=True))
         if light:
             return web.json_response(self._state_payload(full=False))
-        # 无参数的旧 API 保持完整状态，并把本次运行固定为兼容模式（直到进程重启）。
-        self._legacy_full_hold = True
+        # 无参数的旧 API 保持完整状态（不再把进程固定为兼容模式）。
         return web.json_response(self._state_payload(full=True))
 
     async def _h_pair(self, request):
@@ -1346,6 +1717,7 @@ class Server:
         """立即随机化对外 IP、端口、配对码（高级设置里的一键随机按钮）。"""
         host = str(self.settings.get("host") or "0.0.0.0")
         old_port = int(self.settings.get("port") or 8555)
+        old_keys = set(self._sites.keys())
         new_port = random_free_port(host, exclude=old_port)
         if new_port is None:
             return web.json_response(
@@ -1360,7 +1732,6 @@ class Server:
             except OSError:
                 return web.json_response(
                     {"ok": False, "error": "端口 %d 已被占用" % new_port}, status=400)
-        self.settings.set("port", new_port)
         https_ok = await self._add_https(host, new_port + 1)
         ips = lan_ips()
         new_ip = random.choice(ips) if ips else "auto"
@@ -1370,33 +1741,41 @@ class Server:
             if code != old_code:
                 break
             code = new_pair_code()
-        self.settings.set("public_ip", new_ip)
-        self.settings.set("pair_code", code)
+        self.settings.update({"port": new_port, "public_ip": new_ip,
+                              "pair_code": code})
         out = {"port": new_port, "httpsPort": self.https_port,
                "publicIp": new_ip, "pairCode": code}
+        self._schedule_close_stale_sites(old_keys)
         if not https_ok:
             out["warning"] = (
                 "随机端口 %d 已生效，但安全端口 %d 未能启用（可能被其他程序占用）；"
                 "手机麦克风/摄像头需要安全端口，建议再点一次随机" % (new_port, new_port + 1))
-        log.info("一键随机: 对外IP=%s 端口=%s 配对码=%s", new_ip, new_port, code)
+        log.info("一键随机: 对外IP=%s 端口=%s（配对码已更新）", new_ip, new_port)
         self._apply_audio_settings()
         await self._broadcast_settings()
         return web.json_response({"ok": True, "settings": out})
 
     async def _h_status(self, request):
-        rt = self._runtime
-        status = getattr(rt, "status", None) if rt is not None else None
-        return web.json_response({"status": status.snapshot() if status is not None else None})
+        if _query_flag(request, "live"):
+            self.touch_full_state()
+            self.sync_media_lifecycle()
+        client = self._status_client
+        status = client.snapshot() if client is not None else None
+        sensors = client.sensors() if client is not None else None
+        return web.json_response({"status": status, "sensors": sensors})
 
     async def _h_sensors(self, request):
-        rt = self._runtime
-        status = getattr(rt, "status", None) if rt is not None else None
-        if status is None:
-            return web.json_response({"available": False,
-                                      "tempSources": [], "fanSources": []})
-        data = status.sensors()
-        data["available"] = True
-        return web.json_response(data)
+        if _query_flag(request, "live"):
+            self.touch_full_state()
+            self.sync_media_lifecycle()
+        client = self._status_client
+        if client is None:
+            return web.json_response({
+                "available": False, "tempSources": [], "fanSources": [],
+                "current": {"tempSource": self.settings.get("temp_source") or "auto",
+                            "fanSource": self.settings.get("fan_source") or "auto"},
+                "acpiOk": False})
+        return web.json_response(client.sensors())
 
     async def _h_settings(self, request):
         return web.json_response({"settings": _settings_camel(self.settings)})
@@ -1406,6 +1785,21 @@ class Server:
             data = await request.json()
         except Exception:
             data = {}
+        dirty = [False]
+
+        def _set(key, value):
+            self.settings.set(key, value, save=False)
+            dirty[0] = True
+
+        def _flush():
+            if dirty[0]:
+                self.settings.save()
+                dirty[0] = False
+
+        def _fail(status, message):
+            _flush()
+            return web.json_response({"ok": False, "error": message}, status=status)
+
         # 端口变更: 先校验(浏览器屏蔽的端口会 ERR_UNSAFE_PORT 打不开)再绑定, 成功才落盘
         out = {}
         if "port" in data:
@@ -1414,42 +1808,40 @@ class Server:
             except Exception:
                 v = None
             if v is None:
-                return web.json_response(
-                    {"ok": False, "error": "端口必须是数字"}, status=400)
+                return _fail(400, "端口必须是数字")
             if v != self.settings.get("port"):
                 why = port_problem(v)
                 if why:
-                    return web.json_response({"ok": False, "error": why}, status=400)
+                    return _fail(400, why)
                 host = self.settings.get("host") or "0.0.0.0"
                 if (v, False) not in self._sites:
                     try:
                         await self._add_site(host, v)
                     except OSError:
-                        return web.json_response(
-                            {"ok": False, "error": "端口 %d 已被占用" % v}, status=400)
-                self.settings.set("port", v)
+                        return _fail(400, "端口 %d 已被占用" % v)
+                old_keys = set(self._sites.keys())
+                _set("port", v)
                 # HTTPS 端口(v+1) 同步尝试绑定；被占用只告警，不阻塞主端口
                 https_ok = await self._add_https(host, v + 1)
                 out["port"] = v
                 out["httpsPort"] = self.https_port
+                self._schedule_close_stale_sites(old_keys)
                 if not https_ok:
                     out["warning"] = (
                         "主端口已切换到 %d，但安全端口 %d 未能启用（可能被其他程序占用）；"
                         "手机麦克风/摄像头需要安全端口，建议换一个主端口" % (v, v + 1))
-        # 对外展示的局域网 IP：auto=使用全部可用地址
+        # 对外展示的局域网 IP：auto=使用默认路由网卡地址
         if "public_ip" in data or "publicIp" in data:
             v = str(data.get("public_ip", data.get("publicIp")) or "auto").strip() or "auto"
             if v != "auto" and v not in lan_ips():
-                return web.json_response(
-                    {"ok": False, "error": "该 IP 不在当前电脑的局域网地址中"}, status=400)
-            self.settings.set("public_ip", v)
+                return _fail(400, "该 IP 不在当前电脑的局域网地址中")
+            _set("public_ip", v)
             out["publicIp"] = v
         if "pair_code" in data or "pairCode" in data:
             v = str(data.get("pair_code", data.get("pairCode")) or "").strip()
             if not re.match(r"^\d{4}$", v):
-                return web.json_response(
-                    {"ok": False, "error": "配对码必须是 4 位数字"}, status=400)
-            self.settings.set("pair_code", v)
+                return _fail(400, "配对码必须是 4 位数字")
+            _set("pair_code", v)
             out["pairCode"] = v
         def _as_bool(v):
             if isinstance(v, str):
@@ -1457,7 +1849,7 @@ class Server:
             return bool(v)
         if "randomize_on_start" in data or "randomizeOnStart" in data:
             v = _as_bool(data.get("randomize_on_start", data.get("randomizeOnStart")))
-            self.settings.set("randomize_on_start", v)
+            _set("randomize_on_start", v)
             out["randomizeOnStart"] = v
         if "autostart" in data or "autostartEnabled" in data:
             v = _as_bool(data.get("autostart", data.get("autostartEnabled")))
@@ -1465,24 +1857,22 @@ class Server:
                 from .autostart import set_enabled
                 set_enabled(v)
             except Exception as e:
-                return web.json_response(
-                    {"ok": False, "error": "设置开机自启失败: %s" % e}, status=500)
-            self.settings.set("autostart", v)
+                return _fail(500, "设置开机自启失败: %s" % e)
+            _set("autostart", v)
             out["autostart"] = v
         if "minimize_to_tray" in data or "minimizeToTray" in data:
             v = _as_bool(data.get("minimize_to_tray", data.get("minimizeToTray")))
-            self.settings.set("minimize_to_tray", v)
+            _set("minimize_to_tray", v)
             out["minimizeToTray"] = v
         if "disconnect_alert" in data or "disconnectAlert" in data:
             v = _as_bool(data.get("disconnect_alert", data.get("disconnectAlert")))
-            self.settings.set("disconnect_alert", v)
+            _set("disconnect_alert", v)
             out["disconnectAlert"] = v
         if "language" in data:
             v = str(data.get("language") or "auto").strip() or "auto"
             if v != "auto" and not re.match(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$", v):
-                return web.json_response(
-                    {"ok": False, "error": "语言代码格式不正确"}, status=400)
-            self.settings.set("language", v)
+                return _fail(400, "语言代码格式不正确")
+            _set("language", v)
             out["language"] = v
         limits = {"latency_ms": (20, 300), "speaker_latency_ms": (20, 300),
                   "opus_kbps": (16, 510), "speaker_kbps": (16, 510),
@@ -1496,7 +1886,7 @@ class Server:
                 v = v.strip().lower() not in ("0", "false", "off", "no", "")
             else:
                 v = bool(v)
-            self.settings.set("mic_aec", v)
+            _set("mic_aec", v)
             out["micAec"] = v
         # 监控面板（息屏桌面时钟）自定义颜色: #rrggbb
         if "monitor_color" in data or "monitorColor" in data:
@@ -1504,8 +1894,66 @@ class Server:
             if not re.match(r"^#[0-9a-fA-F]{6}$", v):
                 v = "#00e5ff"
             v = v.lower()
-            self.settings.set("monitor_color", v)
+            _set("monitor_color", v)
             out["monitorColor"] = v
+        # 监控面板自定义：字号 / 数据项 / 布局 / 位置 / 对齐
+        if "monitor_font_size" in data or "monitorFontSize" in data:
+            try:
+                v = int(round(float(data.get("monitor_font_size",
+                                              data.get("monitorFontSize")))))
+            except Exception:
+                v = 36
+            v = max(12, min(96, v))
+            _set("monitor_font_size", v)
+            out["monitorFontSize"] = v
+        if "monitor_fields" in data or "monitorFields" in data:
+            raw = data.get("monitor_fields", data.get("monitorFields"))
+            if isinstance(raw, (list, tuple)):
+                items = [str(x).strip().lower() for x in raw]
+            else:
+                items = [x.strip().lower() for x in str(raw or "").split(",")]
+            allowed_fields = ("cpu", "gpu", "ram", "net", "fans", "clocks",
+                              "battery", "uptime", "fps")
+            picked = []
+            for item in items:
+                if item in allowed_fields and item not in picked:
+                    picked.append(item)
+            v = ",".join(picked)
+            _set("monitor_fields", v)
+            out["monitorFields"] = v
+        if "monitor_layout" in data or "monitorLayout" in data:
+            v = str(data.get("monitor_layout", data.get("monitorLayout"))
+                    or "grid").strip().lower()
+            v = v if v in ("grid", "list") else "grid"
+            _set("monitor_layout", v)
+            out["monitorLayout"] = v
+        if "monitor_position" in data or "monitorPosition" in data:
+            v = str(data.get("monitor_position", data.get("monitorPosition"))
+                    or "center").strip().lower()
+            v = v if v in ("top", "center", "bottom") else "center"
+            _set("monitor_position", v)
+            out["monitorPosition"] = v
+        if "monitor_align" in data or "monitorAlign" in data:
+            v = str(data.get("monitor_align", data.get("monitorAlign"))
+                    or "center").strip().lower()
+            v = v if v in ("left", "center", "right") else "center"
+            _set("monitor_align", v)
+            out["monitorAlign"] = v
+        if "monitor_battery_source" in data or "monitorBatterySource" in data:
+            v = str(data.get("monitor_battery_source",
+                             data.get("monitorBatterySource")) or "phone").strip().lower()
+            v = v if v in ("phone", "pc") else "phone"
+            _set("monitor_battery_source", v)
+            out["monitorBatterySource"] = v
+        # FPS 采集与显示风格（9 个键，清洗逻辑与设备方案共用）
+        fps_present = [k for k in _dp.FPS_KEYS
+                       if k in data or _dp.PROFILE_CAMEL[k] in data]
+        if fps_present:
+            fps_base = {k: self.settings.get(k) for k in _dp.FPS_KEYS}
+            fps_norm = _dp.normalize_settings(data, base=fps_base)
+            for k in fps_present:
+                _set(k, fps_norm[k])
+                out[_dp.PROFILE_CAMEL[k]] = fps_norm[k]
         # 字符串类设置: 设备模式 / 温度源 / 风扇源
         for snake in ("device_mode", "temp_source", "fan_source"):
             camel = SETTINGS_CAMEL[snake]
@@ -1530,13 +1978,16 @@ class Server:
                     self._sync_cam_target()
             else:
                 v = str(v)[:120] or "auto"
-            self.settings.set(snake, v)
+            _set(snake, v)
             out[camel] = v
         for snake, camel in SETTINGS_CAMEL.items():
-            if snake in ("port", "device_mode", "temp_source", "fan_source", "mic_aec",
+            if snake in _dp.FPS_KEYS or snake in ("port", "device_mode",
+                         "temp_source", "fan_source", "mic_aec",
                          "monitor_color", "public_ip", "pair_code",
                          "randomize_on_start", "autostart", "minimize_to_tray",
                          "disconnect_alert",
+                         "monitor_font_size", "monitor_fields", "monitor_layout",
+                         "monitor_position", "monitor_align", "monitor_battery_source",
                          "language") or \
                     (snake not in data and camel not in data):
                 continue
@@ -1546,14 +1997,118 @@ class Server:
                 continue
             lo, hi = limits[snake]
             v = max(lo, min(hi, v))
-            self.settings.set(snake, v)
+            _set(snake, v)
             out[camel] = v
+        _flush()
+        # 电脑端修改监控/FPS 设置时，调整对象跟随当前主控设备：为主控设备
+        # 新建或更新专属方案（旧版设备没有 clientId 时仍走全局广播）。
+        profile_keys = [k for k in _dp.PROFILE_KEYS
+                        if k in data or _dp.PROFILE_CAMEL[k] in data]
+        if profile_keys:
+            pid = self._primary()
+            peer = self.devices.get(pid) if pid else None
+            cid = getattr(peer, "client_id", "") if peer is not None else ""
+            if cid:
+                try:
+                    res = _dp.save(
+                        cid, name=getattr(peer, "name", "") or "",
+                        os=getattr(peer, "os", "") or "",
+                        # 只写入本次请求改动的键，其余沿用该设备已有方案（不会被
+                        # 全局设置覆盖掉设备自定义的颜色/字段等）。
+                        settings={k: self.settings.get(k)
+                                  for k in profile_keys
+                                  if k in data or _dp.PROFILE_CAMEL[k] in data})
+                    if not res.get("ok"):
+                        log.info("主控设备方案未保存: %s", res.get("error", ""))
+                except Exception:
+                    log.debug("保存主控设备方案失败", exc_info=True)
+        if ("statusInterval" in out or "tempSource" in out
+                or "fanSource" in out):
+            self._configure_status_worker()
         if "statusInterval" in out and time.monotonic() < self._explicit_full_until:
             # 修改刷新间隔时同步续期，避免旧租约在客户端应用新间隔前到期。
             self.touch_full_state()
         self._apply_audio_settings()
         await self._broadcast_settings()
         return web.json_response({"ok": True, "settings": out})
+
+    # ---------- 每设备监控/FPS 方案 ----------
+
+    async def _h_device_profile_get(self, request):
+        cid = str(request.query.get("clientId") or "")
+        if not _dp.is_valid_client_id(cid):
+            return web.json_response({"ok": False,
+                                      "error": _dp.INVALID_CLIENT_ERROR},
+                                     status=400)
+        if not self._profile_owner_ok(request, cid):
+            return web.json_response({"ok": False, "error": "无权访问该设备方案"},
+                                     status=403)
+        count = _dp.count()
+        return web.json_response({
+            "ok": True, "profile": _dp.get(cid), "count": count,
+            "max": _dp.MAX_PROFILES, "full": count >= _dp.MAX_PROFILES})
+
+    async def _h_device_profile_post(self, request):
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if not self._profile_owner_ok(request, data.get("clientId")):
+            return web.json_response({"ok": False, "error": "无权修改该设备方案"},
+                                     status=403)
+        res = _dp.save(data.get("clientId"), data.get("name"),
+                       data.get("os"), data.get("settings"))
+        payload = {k: res.get(k) for k in
+                   ("ok", "error", "code", "profile", "count", "max", "full")}
+        if res.get("ok") and res.get("profile"):
+            cid = res["profile"].get("clientId", "")
+            base = _settings_camel(self.settings)
+            for peer in list(self.devices.values()):
+                if getattr(peer, "client_id", "") == cid:
+                    try:
+                        await peer.send({"type": "settings",
+                                         "settings": _dp.effective_settings(cid, base)})
+                    except Exception:
+                        pass
+        return web.json_response(payload, status=int(res.get("status") or 200))
+
+    async def _h_device_profiles_list(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"ok": False,
+                                      "error": "仅限本机操作"}, status=403)
+        count = _dp.count()
+        return web.json_response({
+            "ok": True, "profiles": _dp.list_profiles(), "count": count,
+            "max": _dp.MAX_PROFILES, "full": count >= _dp.MAX_PROFILES})
+
+    async def _h_device_profile_delete(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"ok": False,
+                                      "error": "仅限本机操作"}, status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        cid = data.get("clientId")
+        deleted = _dp.delete(cid)
+        count = _dp.count()
+        if deleted and cid:
+            base = _settings_camel(self.settings)
+            for peer in list(self.devices.values()):
+                if getattr(peer, "client_id", "") != cid:
+                    continue
+                try:
+                    await peer.send({"type": "settings",
+                                     "settings": _dp.effective_settings("", base)})
+                except Exception:
+                    pass
+        return web.json_response({
+            "ok": True, "deleted": bool(deleted), "count": count,
+            "max": _dp.MAX_PROFILES, "full": count >= _dp.MAX_PROFILES})
 
     async def _h_audio_select(self, request):
         try:
@@ -1587,6 +2142,185 @@ class Server:
                 container.monitor.restart()
         return web.json_response({"ok": True})
 
+    async def _h_audio(self, request):
+        """按需获取音频设备/电平/回声信息，避免每次状态轮询都全量枚举。"""
+        if _query_flag(request, "fresh"):
+            self._audio_enum_cache = None
+        return web.json_response(self._audio_payload())
+
+    async def _h_audio_stream(self, request):
+        """旧浏览器 <audio> 用的 MP3 实时流（48 kHz 立体声）。
+
+        老 iOS Safari 的 ScriptProcessor 不可靠，改为标准 HTTP MP3 流。
+        每个流连接临时让音频采集保持运行，断开后恢复常规生命周期。
+        """
+        try:
+            import numpy as np
+            import av
+            from av.audio.frame import AudioFrame
+            from av.audio.resampler import AudioResampler
+        except Exception as e:
+            return web.json_response(
+                {"ok": False, "error": "MP3 encoder unavailable: %s" % e},
+                status=503)
+        self._audio_stream_clients = getattr(
+            self, "_audio_stream_clients", 0) + 1
+        bc = None
+        q = None
+        try:
+            self.sync_media_lifecycle()
+            bc = self.ensure_broadcaster()
+            loop = asyncio.get_running_loop()
+            q = bc.subscribe(loop=loop, maxsize=6)
+            try:
+                enc = av.CodecContext.create("libmp3lame", "w")
+                enc.sample_rate = 48000
+                enc.layout = "stereo"
+                enc.format = "s16p"
+                enc.bit_rate = 128000
+                enc.open()
+                rs = AudioResampler(format="s16p", layout="stereo",
+                                    rate=48000)
+            except Exception as e:
+                return web.json_response(
+                    {"ok": False, "error": "MP3 encoder init failed: %s" % e},
+                    status=503)
+            resp = web.StreamResponse(status=200, reason="OK", headers={
+                "Content-Type": "audio/mpeg",
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+                "Accept-Ranges": "none",
+            })
+            await resp.prepare(request)
+            silence = np.zeros((1, 960 * 2), dtype=np.float32)
+            next_at = time.monotonic()
+            try:
+                while True:
+                    try:
+                        frame = await asyncio.wait_for(q.get(), timeout=0.02)
+                        arr = np.frombuffer(frame, dtype="<f4")
+                        if arr.size < 2:
+                            continue
+                        arr = arr[: (arr.size // 2) * 2].reshape(1, -1)
+                    except asyncio.TimeoutError:
+                        tr = request.transport
+                        if tr is None or tr.is_closing():
+                            break
+                        # 没有新帧时也补静音，避免旧 Safari 的音频流因长时间无数据而停止播放
+                        arr = silence
+                    af = AudioFrame.from_ndarray(
+                        arr, format="flt", layout="stereo")
+                    af.sample_rate = 48000
+                    for rf in rs.resample(af):
+                        for pkt in enc.encode(rf):
+                            await resp.write(bytes(pkt))
+                    # 保持 20 ms/帧的实时节奏：采集没有回调时也要按实时速度补静音，
+                    # 否则浏览器看到的码流远慢于实时，媒体一直缓冲、停在 playing 之前。
+                    next_at += 0.02
+                    now = time.monotonic()
+                    if next_at > now:
+                        await asyncio.sleep(min(next_at - now, 0.05))
+                    elif now - next_at > 0.2:
+                        next_at = now
+            except (asyncio.CancelledError, ConnectionResetError,
+                    RuntimeError):
+                pass
+            try:
+                await resp.write_eof()
+            except Exception:
+                pass
+            return resp
+        finally:
+            if bc is not None and q is not None:
+                bc.unsubscribe(q)
+            self._audio_stream_clients = max(
+                0, getattr(self, "_audio_stream_clients", 1) - 1)
+            try:
+                self.sync_media_lifecycle()
+            except Exception:
+                pass
+
+    async def _h_audio_pcm(self, request):
+        """旧浏览器 Web Audio 用的 PCM 拉流。
+
+        用 after=<帧序号> 续传：两次请求间隙产生的帧保留在广播器历史里，
+        下一次请求会补发，避免旧手机反复拉流时因请求间隔丢帧而卡顿。
+        首次请求（不带 after）先等约 0.8s 攒一点缓冲再返回。
+        """
+        import array as _array
+        self._audio_stream_clients = getattr(
+            self, "_audio_stream_clients", 0) + 1
+        bc = None
+        try:
+            self.sync_media_lifecycle()
+            bc = self.ensure_broadcaster()
+            loop = asyncio.get_running_loop()
+            after_raw = request.query.get("after")
+            after = None
+            if after_raw not in (None, ""):
+                try:
+                    after = int(after_raw)
+                except Exception:
+                    after = None
+            prefill = 4           # 首次只等 80ms 就起播
+            max_frames = 8        # 每次最多给 160ms，尽快交最新帧
+            deadline = loop.time() + 0.25
+            selected = []
+            last_seq = after if after is not None else 0
+            chunks = []
+            while True:
+                hist = bc.history_snapshot()
+                if after is None:
+                    if len(hist) >= prefill:
+                        selected = hist[-prefill:]
+                    elif loop.time() < deadline:
+                        await asyncio.sleep(0.01)
+                        continue
+                    else:
+                        selected = hist[-prefill:]
+                    last_seq = selected[-1][0] if selected else 0
+                    break
+                new = [(s, f) for (s, f) in hist if s > after]
+                if new:
+                    # 网络卡顿后积压的旧帧直接丢掉，只发最新的，避免延迟越滚越大
+                    if len(new) > 6:
+                        new = new[-3:]
+                    selected = new[:max_frames]
+                    last_seq = selected[-1][0] if selected else after
+                    break
+                if loop.time() >= deadline:
+                    break
+                await asyncio.sleep(0.01)
+            for _seq, frame in selected:
+                if hasattr(frame, "reshape"):
+                    try:
+                        frame = frame.reshape(-1)
+                    except Exception:
+                        pass
+                vals = _array.array("h")
+                for v in frame:
+                    x = float(v)
+                    if x > 1.0:
+                        x = 1.0
+                    elif x < -1.0:
+                        x = -1.0
+                    vals.append(int(x * 32767.0))
+                if vals:
+                    raw = vals.tobytes()
+                    chunks.append(raw)
+            body = b"".join(chunks)
+            return web.Response(body=body,
+                                content_type="application/octet-stream",
+                                headers={"Cache-Control": "no-store, no-cache",
+                                         "X-Audio-Seq": str(last_seq)})
+        finally:
+            self._audio_stream_clients = max(
+                0, getattr(self, "_audio_stream_clients", 1) - 1)
+            try:
+                self.sync_media_lifecycle()
+            except Exception:
+                pass
+
     async def _h_mix(self, request):
         try:
             data = await request.json()
@@ -1594,16 +2328,7 @@ class Server:
             data = {}
         enabled = bool(data.get("enabled"))
         self.settings.set("mix_enabled", enabled)
-        if self._legacy_full_hold:
-            if enabled:
-                self.ensure_mix()
-                self.ensure_capture()
-            else:
-                self.stop_mix()
-        elif enabled:
-            self.sync_media_lifecycle()
-        else:
-            self.sync_media_lifecycle()
+        self.sync_media_lifecycle()
         return web.json_response({"ok": True, "enabled": enabled})
 
     async def _h_monitor(self, request):
@@ -1614,15 +2339,7 @@ class Server:
             data = {}
         enabled = bool(data.get("enabled"))
         self.settings.set("monitor_enabled", enabled)
-        if self._legacy_full_hold:
-            if enabled:
-                self.ensure_monitor()
-            else:
-                self.stop_monitor()
-        elif enabled:
-            self.sync_media_lifecycle()
-        else:
-            self.sync_media_lifecycle()
+        self.sync_media_lifecycle()
         return web.json_response({"ok": True, "enabled": enabled})
 
     async def _h_pairing(self, request):
@@ -1661,7 +2378,7 @@ class Server:
             data = {}
         feature = str(data.get("feature") or "")
         enabled = bool(data.get("enabled"))
-        if getattr(peer, "legacy", False) and feature in ("mic", "speaker", "cam", "wakelock"):
+        if getattr(peer, "legacy", False) and feature in ("mic", "cam"):
             return web.json_response({"ok": False, "error": "该设备不支持此功能"},
                                      status=400)
         if feature in ("mic", "speaker", "cam", "monitor", "wakelock"):
@@ -1724,13 +2441,17 @@ class Server:
         peer = LegacyPeer(self, uuid.uuid4().hex[:8], name, os_name)
         if facing in ("user", "environment"):
             peer.cam_facing = facing
+        cid = self._bind_device_client(peer, request.query.get("clientId"), request)
         self.devices[peer.id] = peer
         self._sync_cam_target()
-        await peer.send({"type": "welcome", "ok": True, "deviceId": peer.id,
-                         "pc": self.settings.get("device_name"),
-                         "mode": self.settings.get("device_mode"),
-                         "settings": _settings_camel(self.settings),
-                         "legacy": True})
+        base = _settings_camel(self.settings)
+        welcome = {"type": "welcome", "ok": True, "deviceId": peer.id,
+                   "pc": self.settings.get("device_name"),
+                   "mode": self.settings.get("device_mode"),
+                   "legacy": True, "clientId": cid,
+                   "audioToken": self._issue_audio_token(peer)}
+        welcome.update(self._welcome_profile_fields(cid, base))
+        await peer.send(welcome)
         await peer.send({"type": "devices-changed",
                          "devices": self._devices_payload(),
                          "primaryDevice": self._primary(),
@@ -1791,15 +2512,22 @@ class Server:
         peer.polling = True
         if facing in ("user", "environment"):
             peer.cam_facing = facing
+        cid = self._bind_device_client(peer, data.get("clientId"), request)
         self.devices[peer.id] = peer
+        try:
+            self.ensure_status()
+        except Exception:
+            log.debug("旧页设备接入时启动状态采集失败", exc_info=True)
         self._sync_cam_target()
         welcome = {
             "type": "welcome", "ok": True, "deviceId": peer.id,
             "pc": self.settings.get("device_name"),
             "mode": self.settings.get("device_mode"),
-            "settings": _settings_camel(self.settings),
-            "legacy": True, "polling": True,
+            "legacy": True, "polling": True, "clientId": cid,
+            "audioToken": self._issue_audio_token(peer),
         }
+        welcome.update(self._welcome_profile_fields(cid,
+                      _settings_camel(self.settings)))
         devices_msg = {
             "type": "devices-changed",
             "devices": self._devices_payload(),
@@ -1845,13 +2573,28 @@ class Server:
                 messages.append(json.loads(item))
             except Exception:
                 continue
-        rt = self._runtime
-        status = getattr(rt, "status", None) if rt is not None else None
-        if time.monotonic() - float(getattr(peer, "last_poll_status_at", 0.0)) >= self._status_interval():
-            peer.last_poll_status_at = time.monotonic()
-            messages.append({"type": "status",
-                             "status": status.snapshot() if status is not None else None})
-        return web.json_response({"ok": True, "messages": messages})
+        client = self._status_client
+        snap = client.snapshot() if client is not None else None
+        now = time.monotonic()
+        if snap is None or (now - float(getattr(peer, "last_poll_status_at", 0.0))
+                            >= min(1.0, self._status_interval())):
+            self.touch_full_state()
+            try:
+                self.ensure_status()
+            except Exception:
+                log.debug("旧页轮询时启动状态采集失败", exc_info=True)
+            client = self._status_client
+            snap = client.snapshot() if client is not None else None
+            if snap is not None:
+                peer.last_poll_status_at = now
+        if snap is not None:
+            messages.append({"type": "status", "status": snap})
+        return web.json_response({
+            "ok": True,
+            "messages": messages,
+            "settings": _dp.effective_settings(
+                getattr(peer, "client_id", ""), _settings_camel(self.settings)),
+        })
 
     async def _h_device_leave(self, request):
         """旧浏览器设备主动离开（页面关闭/刷新）。"""
@@ -1885,8 +2628,11 @@ class Server:
             raise web.HTTPNotFound(text="设备不在线")
         feats = data.get("features") or {}
         if isinstance(feats, dict):
-            for key in ("mic", "speaker", "cam", "wakelock"):
+            for key in ("mic", "cam", "wakelock"):
                 peer.features[key] = False
+            if "speaker" in feats:
+                # 旧页面用 <audio> 播放 HTTP MP3 流，不需要 WebSocket/Web Audio。
+                peer.features["speaker"] = bool(feats["speaker"])
             if "monitor" in feats:
                 peer.features["monitor"] = bool(feats["monitor"])
             peer.last_seen = time.time()
@@ -1904,6 +2650,7 @@ class Server:
         peer = self.devices.get(str(data.get("id") or ""))
         if peer is None or not getattr(peer, "legacy", False):
             raise web.HTTPNotFound(text="设备不在线")
+        old_batt = (peer.battery, peer.battery_note)
         if "battery" in data:
             peer.battery = data.get("battery") if isinstance(data.get("battery"), dict) else None
             if peer.battery is not None:
@@ -1914,6 +2661,8 @@ class Server:
         if data.get("latencyMs") is not None:
             peer.latency_ms = data["latencyMs"]
         peer.last_seen = time.time()
+        if (peer.battery, peer.battery_note) != old_batt:
+            await self._broadcast_devices()
         return web.json_response({"ok": True})
 
     async def _h_cam_snapshot(self, request):
@@ -1970,6 +2719,11 @@ class Server:
         local = self._is_loopback_request(request)
         try:
             async for msg in ws:
+                if msg.type == WSMsgType.BINARY:
+                    if peer is not None:
+                        peer.last_seen = time.time()
+                        peer.feed_pcm_audio(msg.data)
+                    continue
                 if msg.type != WSMsgType.TEXT:
                     continue
                 try:
@@ -1998,11 +2752,12 @@ class Server:
                                              "devices": self._devices_payload(),
                                              "primaryDevice": self._primary(),
                                              "mode": self.settings.get("device_mode")})
-                        rt = self._runtime
-                        status = getattr(rt, "status", None) if rt is not None else None
+                        self.touch_full_state()
+                        self.ensure_status()
+                        client = self._status_client
                         await observer.send({
                             "type": "status",
-                            "status": status.snapshot() if status is not None else None})
+                            "status": client.snapshot() if client is not None else None})
                         log.info("PC 观察者已接入 (共 %d 个)", len(self._observers))
                         continue
                     if self.settings.get("pairing_enabled") and ws_session is None:
@@ -2012,7 +2767,11 @@ class Server:
                                                 "pairRequired": True})
                             await ws.close()
                             return ws
-                        if data.get("code") != self.settings.get("pair_code"):
+                        supplied_code = str(data.get("code") or "")
+                        expected_code = str(self.settings.get("pair_code") or "")
+                        if not expected_code or not hmac.compare_digest(
+                                supplied_code.encode("utf-8"),
+                                expected_code.encode("utf-8")):
                             if not local:
                                 self._pair_note_failure(remote)
                             log.warning("配对失败(WebSocket): %s", remote or "?")
@@ -2040,14 +2799,19 @@ class Server:
                                               name, os_name)
                     if data.get("facing") in ("user", "environment"):
                         peer.cam_facing = data["facing"]
+                    cid = self._bind_device_client(peer, data.get("clientId"), request)
                     peer.start_writer()
                     self.devices[peer.id] = peer
                     self._sync_cam_target()
-                    await peer.send({"type": "welcome", "ok": True,
-                                     "deviceId": peer.id,
-                                     "pc": self.settings.get("device_name"),
-                                     "mode": self.settings.get("device_mode"),
-                                     "settings": _settings_camel(self.settings)})
+                    base = _settings_camel(self.settings)
+                    welcome = {"type": "welcome", "ok": True,
+                               "deviceId": peer.id,
+                               "pc": self.settings.get("device_name"),
+                               "mode": self.settings.get("device_mode"),
+                               "clientId": cid,
+                               "audioToken": self._issue_audio_token(peer)}
+                    welcome.update(self._welcome_profile_fields(cid, base))
+                    await peer.send(welcome)
                     await peer.send({"type": "devices-changed",
                                      "devices": self._devices_payload(),
                                      "primaryDevice": self._primary(),
@@ -2093,12 +2857,30 @@ class Server:
                     await self._broadcast_devices()
                     self.sync_media_lifecycle()
                     await self._sync_after_feature_change(peer)
+                elif mtype == "audio-mode":
+                    mode = str(data.get("mode") or "webrtc").lower()
+                    peer.pcm_audio = mode == "pcm"
+                    try:
+                        peer.audio_rate = max(8000, min(96000, int(data.get("rate") or 48000)))
+                    except Exception:
+                        peer.audio_rate = 48000
+                    peer.last_seen = time.time()
+                    if peer.pcm_audio:
+                        # 客户端从摄像头+WebRTC 切到纯音频 PCM：主动关掉旧 PC，
+                        # 避免旧 PC 的 disconnected/failed 误报成异常断开。
+                        try:
+                            await peer._close_pc()
+                        except Exception:
+                            log.debug("关闭旧 WebRTC 连接失败", exc_info=True)
+                        self.sync_media_lifecycle()
+                    await self._sync_after_feature_change(peer)
                 elif mtype == "cam-face":
                     facing = "environment" if data.get("facing") == "environment" else "user"
                     if peer.cam_facing != facing:
                         peer.cam_facing = facing
                         await self._broadcast_devices()
                 elif mtype == "telemetry":
+                    old_batt = (peer.battery, peer.battery_note)
                     if "battery" in data:
                         peer.battery = data.get("battery") if isinstance(data.get("battery"), dict) else None
                         if peer.battery is not None:
@@ -2109,6 +2891,8 @@ class Server:
                     if data.get("latencyMs") is not None:
                         peer.latency_ms = data["latencyMs"]
                     peer.last_seen = time.time()
+                    if (peer.battery, peer.battery_note) != old_batt:
+                        await self._broadcast_devices()
                 elif mtype == "ping":
                     await peer.send({"type": "pong", "t": data.get("t", 0)})
         finally:
@@ -2157,15 +2941,20 @@ class Server:
                 if self._explicit_full_until and mono >= self._explicit_full_until:
                     self._explicit_full_until = 0.0
                     self.sync_media_lifecycle()
+                elif (self._explicit_full_until and self._status_client is not None
+                      and not self._status_client.is_alive()):
+                    try:
+                        self.ensure_status()
+                    except Exception:
+                        log.debug("状态采集子进程重启失败", exc_info=True)
                 # 手机麦克风电平：没有新帧时自然衰减，避免关闭麦克风后电平条一直挂着
                 decay_dt = max(0.0, mono - last_decay)
                 last_decay = mono
                 if decay_dt:
                     self.mic_level = (float(getattr(self, "mic_level", 0.0) or 0.0)
                                       * (0.3 ** (decay_dt / 1.5)))
-                rt = self._runtime
-                status = getattr(rt, "status", None) if rt is not None else None
-                snap = status.snapshot() if status is not None else None
+                client = self._status_client
+                snap = client.snapshot() if client is not None else None
                 ids = tuple(sorted(self.devices))
                 if ids != seen_ids:
                     seen_ids = ids
@@ -2187,11 +2976,13 @@ class Server:
 
     async def _on_startup(self, app):
         self._shutting_down = False
+        self._start_audio_watch()
         self._status_task = asyncio.ensure_future(self._push_status())
         log.info("DeepLink 服务已启动 (v%s)", __version__)
 
     async def _on_shutdown(self, app):
         self._shutting_down = True
+        self._audio_watch_stop.set()
         if self._status_task is not None:
             self._status_task.cancel()
         self.stop_threads()

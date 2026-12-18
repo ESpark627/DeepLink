@@ -1,7 +1,7 @@
 ; DeepLink深度连接 一键安装脚本 (Inno Setup 6)
 ; 编译: ISCC.exe installer\deeplink-setup.iss
 #define MyAppName "DeepLink深度连接"
-#define MyAppVersion "1.37"
+#define MyAppVersion "1.47"
 #define MyAppPublisher "DeepLink"
 #define MyAppExeName "DeepLink.exe"
 
@@ -16,7 +16,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=commandline dialog
 OutputDir=..
-OutputBaseFilename=DeepLink-Setup-1.37
+OutputBaseFilename=DeepLink-Setup-1.47
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -24,7 +24,7 @@ SetupIconFile=..\assets\deeplink.ico
 UninstallDisplayIcon={app}\DeepLink.exe
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-VersionInfoVersion=1.37.0
+VersionInfoVersion=1.47.0
 VersionInfoDescription=DeepLink深度连接 安装程序
 VersionInfoProductName={#MyAppName}
 CloseApplications=yes

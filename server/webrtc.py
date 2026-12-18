@@ -6,7 +6,9 @@
 
 所有 WS 下行消息统一走 send()（单写者队列），避免并发写坏帧。
 """
+import array
 import asyncio
+import audioop
 import json
 import logging
 import time
@@ -81,6 +83,14 @@ class DevicePeer:
         self._send_q = asyncio.Queue(maxsize=256)
         self._send_task = None
         self._pc_down_task = None
+        # 音频-only 设备用 WebSocket PCM 直传，避免为音频加载 aiortc/av/numpy；
+        # 打开摄像头或浏览器不支持 PCM 时才回到 WebRTC。
+        self.pcm_audio = False
+        self.audio_rate = 48000
+        self._pcm_q = None
+        self._pcm_task = None
+        self._pc_rcv_state = None
+        self._mic_rcv_state = None
 
     # ---------- 出站（单写者） ----------
 
@@ -95,7 +105,10 @@ class DevicePeer:
                 if item is None:
                     break
                 try:
-                    await self.ws.send_str(item)
+                    if isinstance(item, (bytes, bytearray, memoryview)):
+                        await self.ws.send_bytes(item)
+                    else:
+                        await self.ws.send_str(item)
                 except Exception:
                     break
         except Exception:
@@ -107,10 +120,19 @@ class DevicePeer:
         except Exception:
             pass
 
+    def send_bytes(self, data):
+        """发送二进制 PCM；队列挤满时直接丢这一帧，避免把控制消息挤掉。"""
+        try:
+            self._send_q.put_nowait(bytes(data))
+        except Exception:
+            pass
+
     # ---------- WebRTC ----------
 
     async def handle_offer(self, sdp, features, seq=None):
         """收到 offer：重建 PC（简化重协商），按功能开关加音轨后应答"""
+        self.pcm_audio = False
+        await self._stop_pcm_speaker()
         mark = getattr(self.server, "mark_heavy_used", None)
         if callable(mark):
             try:
@@ -244,6 +266,124 @@ class DevicePeer:
         if task is not None and not task.done():
             task.cancel()
 
+    # ---------- WebSocket PCM 音频（无摄像头时使用，不加载 WebRTC/numpy） ----------
+
+    async def _stop_pcm_speaker(self):
+        task, self._pcm_task = self._pcm_task, None
+        q, self._pcm_q = self._pcm_q, None
+        if q is not None:
+            try:
+                self.server.broadcaster.unsubscribe(q)
+            except Exception:
+                pass
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        self._pc_rcv_state = None
+
+    async def sync_pcm_audio(self):
+        """按当前功能/传输方式启动或停止扬声器 PCM 下发任务。"""
+        want = bool(
+            self.pcm_audio and not getattr(self, "legacy", False)
+            and self.features.get("speaker") and self.pc is None)
+        if not want:
+            await self._stop_pcm_speaker()
+            return
+        if self._pcm_q is None:
+            try:
+                speaker_ms = float(self.server.settings.get("speaker_latency_ms", 80))
+            except Exception:
+                speaker_ms = 80.0
+            q_frames = max(1, min(15, int(round(speaker_ms / 20.0))))
+            self._pcm_q = self.server.broadcaster.subscribe(
+                asyncio.get_running_loop(), maxsize=q_frames)
+        if self._pcm_task is None or self._pcm_task.done():
+            self._pcm_task = asyncio.ensure_future(self._pcm_speaker_loop(self._pcm_q))
+
+    @staticmethod
+    def _float_to_pcm16(buf):
+        """float32 立体声交错帧 -> int16 小端字节。不依赖 numpy。"""
+        if hasattr(buf, "reshape"):
+            try:
+                buf = buf.reshape(-1)
+            except Exception:
+                pass
+        dtype = getattr(buf, "dtype", None)
+        if dtype is not None and str(dtype) != "float32":
+            try:
+                buf = buf.astype("float32")
+            except Exception:
+                pass
+        vals = []
+        append = vals.append
+        for v in buf:
+            x = float(v)
+            if x > 1.0:
+                x = 1.0
+            elif x < -1.0:
+                x = -1.0
+            append(int(x * 32767.0))
+        return array.array("h", vals).tobytes()
+
+    async def _pcm_speaker_loop(self, q):
+        try:
+            while True:
+                buf = await q.get()
+                pcm = self._float_to_pcm16(buf)
+                rate = int(self.audio_rate or 48000)
+                if rate != 48000:
+                    pcm, self._pc_rcv_state = audioop.ratecv(
+                        pcm, 2, 2, 48000, rate, self._pc_rcv_state)
+                self.send_bytes(pcm)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("设备[%s] PCM 扬声器任务结束", self.name, exc_info=True)
+
+    def feed_pcm_audio(self, data):
+        """手机经 WebSocket 发来的 int16 单声道 PCM -> 本机播放器/监听。
+
+        在事件循环线程原地转换（约几毫秒/百毫秒音频），不引入额外线程。
+        """
+        if not data or not self.features.get("mic"):
+            return
+        try:
+            raw = bytes(data)
+            rate = int(self.audio_rate or 48000)
+            if rate != 48000:
+                raw, self._mic_rcv_state = audioop.ratecv(
+                    raw, 2, 1, rate, 48000, self._mic_rcv_state)
+            if len(raw) % 2:
+                raw = raw[:-1]
+            samples = array.array("h")
+            samples.frombytes(raw)
+            out = array.array("f")
+            peak = 0.0
+            for s in samples:
+                v = s / 32768.0
+                if v < 0:
+                    av = -v
+                else:
+                    av = v
+                if av > peak:
+                    peak = av
+                out.append(v)
+                out.append(v)
+            self.server.mic_level = max(
+                peak, getattr(self.server, "mic_level", 0.0) * 0.995)
+            player = getattr(self.server, "player", None)
+            if player is not None:
+                player.put(out)
+            if self.server.settings.get("monitor_enabled"):
+                mon = getattr(self.server, "monitor", None)
+                if mon is not None:
+                    mon.put(out)
+        except Exception:
+            log.debug("处理 PCM 麦克风数据失败", exc_info=True)
+
     async def _handle_track(self, track, pc=None):
         try:
             if track.kind == "audio" and self.features.get("mic"):
@@ -301,7 +441,6 @@ class DevicePeer:
         need_drop = True
         try:
             if self.features.get("mic"):
-                player = self.server.player
                 while True:
                     frame = await track.recv()
                     if not self.features.get("mic"):
@@ -316,7 +455,9 @@ class DevicePeer:
                     except Exception:
                         pk = 0.0
                     self.server.mic_level = max(pk, getattr(self.server, "mic_level", 0.0) * 0.995)
-                    player.put(x)
+                    player = getattr(self.server, "player", None)
+                    if player is not None:
+                        player.put(x)
                     # 本机试听：把手机麦克风声音同步送到本机试听播放器
                     if self.server.settings.get("monitor_enabled"):
                         mon = getattr(self.server, "monitor", None)
@@ -359,6 +500,9 @@ class DevicePeer:
     async def close_pc_if_idle(self):
         """关闭没有任何媒体功能的空 PC（所有开关关闭 / 断开后回收）。"""
         features = self.features or {}
+        if self.pcm_audio:
+            await self.sync_pcm_audio()
+            return
         if any(features.get(k) for k in ("mic", "speaker", "cam")):
             return
         if self.pc is not None:
@@ -368,6 +512,8 @@ class DevicePeer:
         removed = self.server.devices.pop(self.id, None)
         if removed is not None and not expected:
             self.server.notify_disconnect(self, "连接异常断开")
+        self.pcm_audio = False
+        await self._stop_pcm_speaker()
         await self._close_pc()
         try:
             await self._send_q.put(None)

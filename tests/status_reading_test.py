@@ -10,13 +10,19 @@
 - LHM 没有有效频率时使用 Windows 性能计数器 / psutil 回退；
 - Windows PDH 频率源能返回当前的逻辑处理器频率。
 """
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+# 单元测试不读取本机正在运行的传感器助手文件，避免 hardwareSensors 断言受环境影响。
+os.environ["DEEPLINK_SENSOR_HELPER_FILE"] = os.path.join(
+    tempfile.gettempdir(), "deeplink-test-no-sensor-helper.json")
 
 from server.cpu_freq import WindowsCpuFrequency  # noqa: E402
 from server.gpu_load import WindowsGpuLoad, pick_gpu_utilization  # noqa: E402

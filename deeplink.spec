@@ -8,6 +8,10 @@ datas = [
     ("web", "web"),
     ("lib", "lib"),
     ("assets", "assets"),
+    # 游戏 FPS 采集器：官方 PresentMon 控制台版（MIT），运行时由
+    # server/fps_collector.py 从 _internal/vendor/presentmon 定位并启动。
+    # 仅作为数据文件随包分发，不注册服务、不写入系统目录。
+    ("vendor/presentmon", "vendor/presentmon"),
 ]
 binaries = []
 hiddenimports = []
@@ -16,7 +20,7 @@ hiddenimports = []
 hiddenimports += ["PIL", "PIL.Image"]
 
 # 带数据/依赖的包整体收集
-for pkg in ("webview", "pythonnet", "clr_loader", "pyvirtualcam"):
+for pkg in ("webview", "pythonnet", "clr_loader", "pyvirtualcam", "pycaw", "comtypes"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

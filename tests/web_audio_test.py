@@ -1,4 +1,4 @@
-"""浏览器音频设置与 WebRTC 音质/延迟回归（需要独立测试服务和无头 Edge CDP）。
+"""浏览器音频设置与 PCM 音频链路回归（需要独立测试服务和无头 Edge CDP）。
 
 前置：
   - 测试服务 http://127.0.0.1:8780，且当前没有设备接入
@@ -11,8 +11,8 @@
 覆盖：
   - 四个音频设置控件的选项/默认值与 PC/设备页同步
   - PC 主控页修改设置后服务端保存、设备页即时更新
-  - 设备页通过麦克风+扬声器建立 WebRTC：麦克风 sender maxBitrate、接收端播放延迟提示
-  - 修改扬声器缓冲会重协商；修改麦克风码率会即时 setParameters 且不重协商
+  - 纯音频（无摄像头）走 WebSocket PCM：麦克风电平、电脑声音二进制帧、不创建 RTCPeerConnection
+  - 修改扬声器缓冲/麦克风码率/麦克风缓冲后设置即时生效，PCM 继续传输
 """
 import argparse
 import asyncio
@@ -47,46 +47,33 @@ SELECT_JS = r"""(() => {
   return out;
 })()"""
 
-PC_INFO_JS = r"""(() => {
-  const list = (window.__audioProbe && window.__audioProbe.pcs) || [];
-  const pc = list[list.length - 1] || null;
-  const safe = (fn, fallback) => { try { return fn(); } catch (e) { return fallback; } };
-  return {
-    count: list.length,
-    remote: !!(pc && pc.remoteDescription),
-    signaling: pc ? pc.signalingState : null,
-    connection: pc ? pc.connectionState : null,
-    senders: pc ? pc.getSenders().map(s => {
-      const params = safe(() => s.getParameters(), {}) || {};
-      const enc = (params.encodings || [])[0] || {};
-      return {
-        kind: s.track ? s.track.kind : null,
-        maxBitrate: enc.maxBitrate == null ? null : enc.maxBitrate
-      };
-    }) : [],
-    receivers: pc ? pc.getReceivers().map(r => ({
-      kind: r.track ? r.track.kind : null,
-      playout: typeof r.playoutDelayHint === 'number' ? r.playoutDelayHint : null,
-      jitter: typeof r.jitterBufferTarget === 'number' ? r.jitterBufferTarget : null
-    })) : []
+PROBE_JS = r"""
+window.__rtcCount = 0;
+window.__pcmRx = 0;
+(function () {
+  const OrigWS = window.WebSocket;
+  window.WebSocket = function (...a) {
+    const ws = new OrigWS(...a);
+    ws.addEventListener('message', function (e) {
+      if (typeof e.data !== 'string') window.__pcmRx++;
+    });
+    return ws;
   };
-})()"""
-
-INSTALL_PROBE_JS = r"""(() => {
-  if (window.__audioProbe) return 'already';
-  const Orig = window.RTCPeerConnection;
-  if (!Orig) return 'missing';
-  const pcs = [];
-  class ProbePC extends Orig {
-    constructor(config) {
-      super(config);
-      pcs.push(this);
-    }
+  window.WebSocket.prototype = OrigWS.prototype;
+  window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+  window.WebSocket.OPEN = OrigWS.OPEN;
+  window.WebSocket.CLOSING = OrigWS.CLOSING;
+  window.WebSocket.CLOSED = OrigWS.CLOSED;
+  if (window.RTCPeerConnection) {
+    const OrigRTC = window.RTCPeerConnection;
+    window.RTCPeerConnection = function (...a) {
+      window.__rtcCount++;
+      return new OrigRTC(...a);
+    };
+    window.RTCPeerConnection.prototype = OrigRTC.prototype;
   }
-  window.RTCPeerConnection = ProbePC;
-  window.__audioProbe = { pcs };
-  return 'installed';
-})()"""
+})();
+"""
 
 
 def check(name, ok, detail=""):
@@ -150,31 +137,6 @@ async def wait_feature(session, base, name, key, want, timeout=10):
     return await wait_until(ok, timeout, f"设备 {key}={want}")
 
 
-async def pc_info(page):
-    v = await page.eval(PC_INFO_JS)
-    return v if isinstance(v, dict) else {}
-
-
-async def wait_pc(page, count, timeout=25, label="WebRTC 已连接"):
-    async def ok():
-        info = await pc_info(page)
-        if (info.get("count", 0) >= count and info.get("remote")
-                and info.get("connection") == "connected"):
-            return info
-        return None
-    return await wait_until(ok, timeout, label)
-
-
-async def wait_sender_bitrate(page, want, timeout=10):
-    async def ok():
-        info = await pc_info(page)
-        for s in info.get("senders") or []:
-            if s.get("kind") == "audio" and s.get("maxBitrate") == want:
-                return info
-        return None
-    return await wait_until(ok, timeout, f"麦克风 sender maxBitrate={want}")
-
-
 async def change_select(page, select_id, value):
     script = (
         "(() => { const el = document.getElementById(" + json.dumps(select_id) + "); "
@@ -187,15 +149,20 @@ async def change_select(page, select_id, value):
     check(f"设置 {select_id}={value}", str(got) == str(value), str(got))
 
 
-def has_receiver_latency(info, seconds, milliseconds):
-    for r in info.get("receivers") or []:
-        if r.get("kind") != "audio":
-            continue
-        playout_ok = r.get("playout") is not None and abs(r["playout"] - seconds) < 0.002
-        jitter_ok = r.get("jitter") == milliseconds
-        if playout_ok or jitter_ok:
-            return True
-    return False
+async def eval_num(page, expr):
+    v = await page.eval(expr)
+    return v if isinstance(v, (int, float)) else 0
+
+
+async def mic_level(session, base, name):
+    async def ok():
+        d = await dev_of(session, base, name)
+        if not d or not (d.get("features") or {}).get("mic"):
+            return None
+        st = await get_state(session, base)
+        ml = (st.get("audio") or {}).get("micLevel")
+        return ml if isinstance(ml, (int, float)) and ml > 0.2 else None
+    return await wait_until(ok, 10, "浏览器 PCM 麦克风电平")
 
 
 async def check_console(page, label):
@@ -204,9 +171,8 @@ async def check_console(page, label):
         if str(entry[0]) == "exception":
             bad.append(entry)
         text = str(entry[1]) if len(entry) > 1 else ""
-        if "麦克风码率设置失败" in text or "浏览器未接受麦克风码率设置" in text \
-                or "当前浏览器不支持调节麦克风码率" in text or "协商失败" in text \
-                or "WebRTC 连接失败" in text:
+        if any(k in text for k in ("Uncaught", "AudioContext", "PCM", "麦克风码率设置失败",
+                                   "浏览器未接受麦克风码率设置", "协商失败", "WebRTC 连接失败")):
             bad.append(entry)
     check(label + "无音频链路错误日志", not bad, json.dumps(bad[-3:], ensure_ascii=False))
     log(label + " console: " + json.dumps(page.console[-8:], ensure_ascii=False))
@@ -232,6 +198,7 @@ async def run(args):
             check("测试初始音频设置已生效", True)
 
             mac = await create_page(session, args.debug, mac=True)
+            await mac.call("Page.addScriptToEvaluateOnNewDocument", {"source": PROBE_JS})
             await goto(mac, base + "/?view=pc")
             await mac.eval(
                 "localStorage.setItem('deeplink.code', " + json.dumps(str(args.code)) + ");"
@@ -271,69 +238,96 @@ async def run(args):
                     check(label + " " + sid + " 延迟选项", opts[sid]["options"] == LATENCY_OPTIONS,
                           str(opts[sid]["options"]))
 
-            # 先在主控页把扬声器码率改成 384 kbps；扬声器功能尚未开启，不需要重协商
+            # 主控改扬声器码率
             await change_select(pc_page, "speaker-kbps", 384)
             await wait_audio(session, base, {"speakerKbps": 384})
             await wait_selects(mac, {"speaker-kbps": 384})
             check("主控改扬声器码率后服务端和设备页同步", True)
 
-            pos = await mac.eval(INSTALL_PROBE_JS)
-            check("设备页已安装 RTCPeerConnection 探针", pos == "installed", str(pos))
-            await wait_until(
-                lambda: mac.eval(
-                    "!!document.getElementById('feature-speaker') && !!document.getElementById('feature-mic')"
-                ), 10, "设备页功能卡片已渲染")
-
-            # 开启扬声器 → 浏览器接收 PC 声音，检查 receiver 播放延迟提示
+            # 开启扬声器（PCM 下行）
             clicked = await click_switch(mac, "speaker")
             log("点击扬声器开关: " + json.dumps(clicked, ensure_ascii=False))
             check("点击设备页扬声器开关成功", bool(clicked.get("checked")), json.dumps(clicked, ensure_ascii=False))
             await wait_feature(session, base, name, "speaker", True)
-            count1 = 1
-            info = await wait_pc(mac, count1, timeout=25, label="扬声器 WebRTC 已连接")
-            check("扬声器接收端设置 80ms 播放缓冲提示", has_receiver_latency(info, 0.080, 80),
-                  json.dumps(info.get("receivers"), ensure_ascii=False))
-            log("扬声器 PC 信息: " + json.dumps(info, ensure_ascii=False))
+            try:
+                import winsound
+                winsound.PlaySound(r"C:\Windows\Media\chimes.wav",
+                                   winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+            except Exception as e:
+                log("无法播放系统测试音: " + repr(e))
+            try:
+                rx = await wait_until(
+                    lambda: _pcm_rx(page=mac), 8, "收到下行 PCM 二进制帧")
+                check("扬声器经 WebSocket 收到二进制 PCM", rx > 0, "帧数=" + str(rx))
+            finally:
+                try:
+                    import winsound
+                    winsound.PlaySound(None, 0)
+                except Exception:
+                    pass
 
-            # 再开启麦克风 → 新的 PC 同时有麦克风 sender 与扬声器 receiver
+            # 开启麦克风（PCM 上行）
             clicked = await click_switch(mac, "mic")
             log("点击麦克风开关: " + json.dumps(clicked, ensure_ascii=False))
             check("点击设备页麦克风开关成功", bool(clicked.get("checked")), json.dumps(clicked, ensure_ascii=False))
             await wait_feature(session, base, name, "mic", True)
-            info = await wait_pc(mac, 2, timeout=30, label="麦克风+扬声器 WebRTC 已连接")
-            await wait_sender_bitrate(mac, TEST_AUDIO["opusKbps"] * 1000)
-            count2 = info.get("count", 2)
-            check("麦克风 sender maxBitrate 默认 192000", True)
+            lvl = await mic_level(session, base, name)
+            check("麦克风 PCM 上行到达服务端并产生电平", lvl > 0.2, "micLevel=" + str(lvl))
+            # 主控页电平条必须随 /api/audio 独立轮询刷新，不能停留在首屏 full 快照
+            ui_lvl = await wait_until(
+                lambda: pc_page.eval(
+                    "(() => { const el = document.getElementById('lvl-mic-v');"
+                    " const txt = el ? el.textContent.trim() : '';"
+                    " return (txt && txt !== '0%') ? txt : ''; })()"),
+                8, "主控页手机麦克风电平条刷新")
+            check("主控页手机麦克风电平条实时刷新", ui_lvl not in ("", "0%"), str(ui_lvl))
+            audio_calls = await eval_num(
+                pc_page,
+                "performance.getEntriesByType('resource')"
+                ".filter((e) => e.name.indexOf('/api/audio') >= 0).length")
+            check("主控页用 /api/audio 独立轮询电平", audio_calls >= 1, "calls=" + str(audio_calls))
+            check("纯音频链路未创建 RTCPeerConnection",
+                  (await eval_num(mac, "window.__rtcCount")) == 0,
+                  "rtcCount=" + str(await eval_num(mac, "window.__rtcCount")))
 
-            # 主控改扬声器缓冲 80→120ms：应触发设备重协商，新 PC 使用 120ms 提示
-            await change_select(pc_page, "speaker-latency-ms", 120)
-            await wait_audio(session, base, {"speakerLatencyMs": 120})
-            await wait_selects(mac, {"speaker-latency-ms": 120})
-            info = await wait_pc(mac, count2 + 1, timeout=30, label="扬声器缓冲改动后的 WebRTC")
-            check("扬声器缓冲改动触发重协商并应用 120ms", has_receiver_latency(info, 0.120, 120),
-                  json.dumps(info.get("receivers"), ensure_ascii=False))
-            count3 = info.get("count", count2 + 1)
+            # 修改扬声器缓冲 80→120ms：设置保存并同步，PCM 不中断
+            # 播放测试音，确认设置变化后仍有下行帧
+            try:
+                import winsound
+                winsound.PlaySound(r"C:\Windows\Media\chimes.wav",
+                                   winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+            except Exception:
+                pass
+            try:
+                before = await eval_num(mac, "window.__pcmRx")
+                await change_select(pc_page, "speaker-latency-ms", 120)
+                await wait_audio(session, base, {"speakerLatencyMs": 120})
+                await wait_selects(mac, {"speaker-latency-ms": 120})
+                rx2 = await wait_until(
+                    lambda: _pcm_grew(mac, before), 8, "PCM 继续传输")
+                check("修改扬声器缓冲后 PCM 继续传输", rx2 > before, f"{before}->{rx2}")
+            finally:
+                try:
+                    import winsound
+                    winsound.PlaySound(None, 0)
+                except Exception:
+                    pass
 
-            # 主控改麦克风码率 192→320kbps：应即时 setParameters，不重建 PC
+            # 修改麦克风码率与缓冲：不重建 RTC，设置同步
             await change_select(pc_page, "opus-kbps", 320)
             await wait_audio(session, base, {"opusKbps": 320})
             await wait_selects(mac, {"opus-kbps": 320})
-            await wait_sender_bitrate(mac, 320000)
-            await asyncio.sleep(1.0)
-            later = await pc_info(mac)
-            check("麦克风码率改动即时生效且不重协商",
-                  later.get("count") == count3, f"count={later.get('count')} expected={count3}")
-
-            # 第四个控件：麦克风缓冲在主控页修改后服务端/设备页同步
             await change_select(pc_page, "latency-ms", 120)
             await wait_audio(session, base, {"latencyMs": 120})
             await wait_selects(mac, {"latency-ms": 120})
-            check("主控改麦克风缓冲后服务端和设备页同步", True)
+            check("麦克风码率/缓冲设置改动同步且未建立 RTC",
+                  (await eval_num(mac, "window.__rtcCount")) == 0,
+                  "rtcCount=" + str(await eval_num(mac, "window.__rtcCount")))
+            check("修改麦克风码率后 PCM 电平仍正常",
+                  (await mic_level(session, base, name)) > 0.2, True)
 
             await check_console(mac, "设备页")
             await check_console(pc_page, "主控页")
-
-            log("设备页当前状态: " + json.dumps(await pc_info(mac), ensure_ascii=False))
         finally:
             for label, page in (("设备页", mac), ("主控页", pc_page)):
                 if page is not None:
@@ -361,6 +355,20 @@ async def run(args):
             except Exception as e:
                 log("清理设备状态失败: " + repr(e))
     return 0
+
+
+async def _pcm_rx(page):
+    return (await eval_num(page, "window.__pcmRx")) or None
+
+
+async def _pcm_grew(page, before):
+    now = await eval_num(page, "window.__pcmRx")
+    return now if now > before else None
+
+
+async def eval_num(page, expr):
+    v = await page.eval(expr)
+    return v if isinstance(v, (int, float)) else 0
 
 
 async def _no_devices(session, base):

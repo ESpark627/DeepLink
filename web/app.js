@@ -53,6 +53,8 @@
       el.id = 'toast';
       document.body.appendChild(el);
     }
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastTimer);
@@ -102,6 +104,178 @@
     try { a.srcObject = null; } catch (e) { /* 忽略 */ }
   }
 
+  /* ============ WebSocket PCM 音频（无摄像头时的轻量通道） ============
+     手机麦克风 -> int16 单声道二进制帧；电脑声音 -> int16 立体声二进制帧。
+     不经过 WebRTC：电脑端可少加载 aiortc/av/numpy，只保留音频设备层。
+     摄像头仍走 WebRTC（画面无法用 PCM 传）。 */
+  function pcmSupported() {
+    const C = window.AudioContext || window.webkitAudioContext;
+    return !!C && !!C.prototype && typeof C.prototype.createScriptProcessor === 'function';
+  }
+  function ensurePcmContext() {
+    if (state.pcmCtx) return state.pcmCtx;
+    const C = window.AudioContext || window.webkitAudioContext;
+    if (!C) return null;
+    let ctx = null;
+    try { ctx = new C({ sampleRate: 48000 }); } catch (e) {
+      try { ctx = new C(); } catch (e2) { return null; }
+    }
+    state.pcmCtx = ctx;
+    return ctx;
+  }
+  function resumePcmContext(ctx) {
+    if (!ctx || ctx.state !== 'suspended' || !ctx.resume) return;
+    try {
+      const p = ctx.resume();
+      if (p && p.catch) p.catch(() => { /* 下次触摸再试 */ });
+    } catch (e) { /* 忽略 */ }
+  }
+  function stopPcmAudio() {
+    const p = state.pcm;
+    if (!p) return;
+    state.pcm = null;
+    try {
+      if (p.micProc) { p.micProc.onaudioprocess = null; p.micProc.disconnect(); }
+      if (p.micSource) p.micSource.disconnect();
+      if (p.micSink) p.micSink.disconnect();
+    } catch (e) { /* 忽略 */ }
+    try {
+      if (p.playProc) { p.playProc.onaudioprocess = null; p.playProc.disconnect(); }
+    } catch (e) { /* 忽略 */ }
+    if (p.unlock) { document.removeEventListener('pointerdown', p.unlock, true); p.unlock = null; }
+  }
+  function playPcmFrame(buf) {
+    const p = state.pcm;
+    if (!p || !p.ring) return;
+    if (!(buf instanceof ArrayBuffer)) {
+      /* 个别浏览器给 Blob：异步转 ArrayBuffer（binaryType 已尽量设 arraybuffer） */
+      if (buf && typeof buf.arrayBuffer === 'function') {
+        buf.arrayBuffer().then((ab) => { if (state.pcm === p) playPcmFrame(ab); }).catch(() => {});
+      }
+      return;
+    }
+    const frames = Math.floor(buf.byteLength / 4);
+    if (!frames) return;
+    const i16 = new Int16Array(buf, 0, frames * 2);
+    const ring = p.ring, len = ring.length, cap = p.ringCap;
+    let rd = p.ringRead, wr = p.ringWrite, cnt = p.ringCount;
+    for (let i = 0; i < frames; i++) {
+      if (cnt >= cap) { rd = (rd + 2) % len; cnt -= 1; }
+      ring[wr] = i16[i * 2] / 32768;
+      wr = (wr + 1) % len;
+      ring[wr] = i16[i * 2 + 1] / 32768;
+      wr = (wr + 1) % len;
+      cnt += 1;
+    }
+    if (cnt > p.maxFrames) {
+      /* 网络抖动/积压：只保留目标延迟附近的数据，避免越听越延迟 */
+      const drop = Math.max(1, cnt - p.targetFrames);
+      rd = (rd + drop * 2) % len;
+      cnt -= drop;
+    }
+    p.ringRead = rd; p.ringWrite = wr; p.ringCount = cnt;
+  }
+  async function startPcmAudio(f, version) {
+    if (!state.welcomed || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    if (f.mic && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
+      toast('当前环境不支持音视频采集（需 HTTPS 或 localhost）');
+      if (f.mic) { state.features.mic = false; updateFeatureUI('mic'); }
+      savePrefs();
+      sendFeatures();
+      if (!hasActiveMedia()) stopMediaSession();
+      return;
+    }
+    const ctx = ensurePcmContext();
+    if (!ctx) throw new Error('AudioContext 不可用');
+    resumePcmContext(ctx);
+    const rate = Math.round(ctx.sampleRate || 48000);
+    const p = {
+      ctx, rate, micProc: null, micSource: null, micSink: null, playProc: null,
+      ring: null, ringCap: 0, ringRead: 0, ringWrite: 0, ringCount: 0,
+      targetFrames: 0, maxFrames: 0, playing: false, unlock: null
+    };
+    state.pcm = p;
+    const cfg = audioConfigFrom(currentSettings());
+    send({ type: 'audio-mode', mode: 'pcm', rate: rate });
+    send({ type: 'features', features: Object.assign({}, f) });
+    try {
+      if (f.mic) {
+        const s = await acquireMic();
+        if (version !== state.syncVersion || state.pcm !== p) throw staleSyncError();
+        const source = ctx.createMediaStreamSource(s);
+        const proc = ctx.createScriptProcessor(1024, 2, 1);
+        p.micSource = source; p.micProc = proc;
+        proc.onaudioprocess = (ev) => {
+          if (state.pcm !== p) return;
+          const ws = state.ws;
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          const ib = ev.inputBuffer, n = ib.length;
+          const ch0 = ib.getChannelData(0);
+          let ch1 = null;
+          try { if (ib.numberOfChannels > 1) ch1 = ib.getChannelData(1); } catch (e) { ch1 = null; }
+          const out = new Int16Array(n);
+          for (let i = 0; i < n; i++) {
+            let v = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+            if (v > 1) v = 1; else if (v < -1) v = -1;
+            out[i] = Math.round(v * 32767);
+          }
+          try { ws.send(out.buffer); } catch (e) { /* 断线时放弃这一帧 */ }
+        };
+        const sink = ctx.createGain ? ctx.createGain() : null;
+        if (sink) { sink.gain.value = 0; p.micSink = sink; }
+        source.connect(proc);
+        if (sink) { proc.connect(sink); sink.connect(ctx.destination); }
+      } else {
+        stopMic();
+      }
+      if (f.speaker) {
+        const targetFrames = Math.max(1, Math.round(rate * (cfg.speakerLatencyMs || 80) / 1000));
+        const capFrames = Math.max(targetFrames * 4, Math.round(rate * 0.6));
+        p.ring = new Float32Array(capFrames * 2);
+        p.ringCap = capFrames;
+        p.targetFrames = targetFrames;
+        p.maxFrames = Math.max(targetFrames * 3, Math.round(rate * 0.25));
+        const proc2 = ctx.createScriptProcessor(1024, 1, 2);
+        p.playProc = proc2;
+        proc2.onaudioprocess = (ev) => {
+          const out = ev.outputBuffer, n = out.length;
+          const L = out.getChannelData(0);
+          const R = out.numberOfChannels > 1 ? out.getChannelData(1) : null;
+          if (state.pcm !== p || !p.ring) {
+            L.fill(0); if (R) R.fill(0);
+            return;
+          }
+          if (!p.playing && p.ringCount >= p.targetFrames) p.playing = true;
+          const ring = p.ring, len = ring.length;
+          let rd = p.ringRead, cnt = p.ringCount;
+          for (let i = 0; i < n; i++) {
+            if (p.playing && cnt > 0) {
+              L[i] = ring[rd];
+              if (R) R[i] = ring[(rd + 1) % len];
+              rd = (rd + 2) % len;
+              cnt -= 1;
+            } else {
+              L[i] = 0;
+              if (R) R[i] = 0;
+            }
+          }
+          p.ringRead = rd; p.ringCount = cnt;
+          if (p.playing && cnt === 0) p.playing = false;
+        };
+        proc2.connect(ctx.destination);
+        if (ctx.state === 'suspended') {
+          const unlock = () => { resumePcmContext(ctx); };
+          p.unlock = unlock;
+          document.addEventListener('pointerdown', unlock, true);
+        }
+      }
+      if (version !== state.syncVersion || state.pcm !== p) throw staleSyncError();
+    } catch (err) {
+      if (state.pcm === p) stopPcmAudio();
+      throw err;
+    }
+  }
+
   /* ============ 常量 ============ */
   /* 手机/平板永远是数据采集端：即使 URL 带 ?view=pc 或 localStorage 曾经选过主控端，也不能进入主控界面 */
   const isPC = !isMobileDevice() && new URLSearchParams(location.search).get('view') === 'pc';
@@ -109,7 +283,7 @@
   const IS_LOCAL = window.__DEEPLINK_LOCAL__ === true;
   const LEGACY = !isPC && (new URLSearchParams(location.search).get('legacy') === '1'
     || typeof RTCPeerConnection !== 'function');
-  const LS = { name: 'deeplink.name', features: 'deeplink.features', ios: 'deeplink.ios', code: 'deeplink.code', role: 'deeplink.role', camFacing: 'deeplink.camFacing', blackout: 'deeplink.blackout' };
+  const LS = { name: 'deeplink.name', features: 'deeplink.features', ios: 'deeplink.ios', code: 'deeplink.code', role: 'deeplink.role', camFacing: 'deeplink.camFacing', blackout: 'deeplink.blackout', clientId: 'deeplink.clientId' };
   /* 旧版使用的 localStorage 前缀已更换；只按后缀迁移并清掉旧键，不保留旧品牌字面量 */
   function migrateLegacyPrefs() {
     try {
@@ -209,7 +383,9 @@
   }
   function showRoleModal() {
     const m = $('role-modal');
-    if (m) m.hidden = false;
+    if (!m) return;
+    m.hidden = false;
+    try { ($('role-slave') || m).focus(); } catch (e) { /* 忽略 */ }
   }
   let activeRole = null;   /* 当前页面实际生效的角色（'ask' 阶段为 null） */
   function applyRoleChoice(role) {
@@ -240,6 +416,24 @@
     const s = $('role-slave'), m = $('role-master');
     if (s) s.addEventListener('click', () => applyRoleChoice('slave'));
     if (m) m.addEventListener('click', () => applyRoleChoice('master'));
+    /* 对话框语义：Tab 在两项间循环，Esc 采用安全默认（被控端），焦点始终留在弹层内 */
+    const modal = $('role-modal');
+    if (modal) {
+      modal.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); applyRoleChoice('slave'); return; }
+        if (e.key !== 'Tab') return;
+        const items = [];
+        if (s && !s.disabled) items.push(s);
+        if (m && !m.disabled) items.push(m);
+        if (!items.length) return;
+        const idx = items.indexOf(document.activeElement);
+        let next;
+        if (e.shiftKey) next = idx <= 0 ? items.length - 1 : idx - 1;
+        else next = idx < 0 || idx === items.length - 1 ? 0 : idx + 1;
+        e.preventDefault();
+        items[next].focus();
+      });
+    }
   }
   function updateRoleUI() {
     const chip = $('role-chip');
@@ -275,6 +469,392 @@
       if (inp.value !== v) inp.value = v;
     }
   }
+  /* ============ 监控面板自定义（字号/显示项/布局/位置/对齐） ============ */
+  const MON_FIELDS = ['cpu', 'gpu', 'ram', 'net', 'fans', 'clocks', 'fps', 'battery', 'uptime'];
+  const MON_FIELD_DEFAULT = 'cpu,gpu,ram,net,fans,clocks,fps';
+  const FPS_STYLES = ['auto', 'cruise', 'space', 'short', 'standby', 'custom'];
+  const FPS_FIXED_WORDS = {
+    auto: { no_game: 'STANDBY', probing: 'PROBING', blocked: 'SHIELDED' },
+    standby: { no_game: 'STANDBY', probing: 'PROBING', blocked: 'SHIELDED' },
+    cruise: { no_game: '巡航待机', probing: '巡航探测', blocked: '巡航拦截' },
+    space: { no_game: '深空待机', probing: '深空探测', blocked: '深空静默' },
+    short: { no_game: '待机', probing: '探测', blocked: '静默' }
+  };
+  const PROFILE_KEYS_CAMEL = ['monitorColor', 'monitorFontSize', 'monitorFields', 'monitorLayout', 'monitorPosition', 'monitorAlign', 'monitorBatterySource',
+    'fpsStyle', 'fpsCustomEnabled', 'fpsCustomNoGameEnabled', 'fpsCustomProbingEnabled', 'fpsCustomBlockedEnabled',
+    'fpsCustomNoGame', 'fpsCustomProbing', 'fpsCustomBlocked', 'fpsCustomActive'];
+  function parseMonitorFields(v) {
+    const raw = Array.isArray(v) ? v.join(',') : String(v == null ? '' : v);
+    const out = [];
+    raw.split(',').forEach((x) => {
+      const k = String(x || '').trim();
+      if (MON_FIELDS.indexOf(k) >= 0 && out.indexOf(k) < 0) out.push(k);
+    });
+    return out;
+  }
+  function monitorCfgFrom(s) {
+    s = s || {};
+    return {
+      fontSize: settingInt(s.monitorFontSize, 36, 12, 96),
+      fields: parseMonitorFields(s.monitorFields != null ? s.monitorFields : MON_FIELD_DEFAULT),
+      layout: s.monitorLayout === 'list' ? 'list' : 'grid',
+      position: (s.monitorPosition === 'top' || s.monitorPosition === 'bottom') ? s.monitorPosition : 'center',
+      align: (s.monitorAlign === 'left' || s.monitorAlign === 'right') ? s.monitorAlign : 'center',
+      batterySource: s.monitorBatterySource === 'pc' ? 'pc' : 'phone'
+    };
+  }
+  function monitorSettingsNow() {
+    if (isPC) return (state.full && state.full.settings) || state.welcomeSettings || {};
+    return state.welcomeSettings || (state.full && state.full.settings) || {};
+  }
+  function monitorConfigFrom() { return monitorCfgFrom(monitorSettingsNow()); }
+  function fpsCfgFrom(s) {
+    s = s || {};
+    const style = FPS_STYLES.indexOf(s.fpsStyle) >= 0 ? s.fpsStyle : 'auto';
+    return {
+      style: style,
+      enabled: s.fpsCustomEnabled === true,
+      noGameEnabled: s.fpsCustomNoGameEnabled === true,
+      probingEnabled: s.fpsCustomProbingEnabled === true,
+      blockedEnabled: s.fpsCustomBlockedEnabled === true,
+      noGame: String(s.fpsCustomNoGame == null ? '' : s.fpsCustomNoGame),
+      probing: String(s.fpsCustomProbing == null ? '' : s.fpsCustomProbing),
+      blocked: String(s.fpsCustomBlocked == null ? '' : s.fpsCustomBlocked),
+      active: String(s.fpsCustomActive == null ? '' : s.fpsCustomActive)
+    };
+  }
+  function i18nText(src) {
+    const i18n = window.DeepLinkI18n;
+    return (i18n && typeof i18n.translate === 'function') ? i18n.translate(src) : src;
+  }
+  function fpsWordFor(cfg, stateName) {
+    const fixed = FPS_FIXED_WORDS[cfg.style] || FPS_FIXED_WORDS.auto;
+    if (cfg.style === 'custom') {
+      const custom = stateName === 'no_game' ? (cfg.noGameEnabled ? cfg.noGame : '')
+        : stateName === 'probing' ? (cfg.probingEnabled ? cfg.probing : '')
+          : (cfg.blockedEnabled ? cfg.blocked : '');
+      if (custom && custom.trim()) return custom.trim();
+      return fixed[stateName] || '';
+    }
+    const w = fixed[stateName] || '';
+    return cfg.style === 'auto' || cfg.style === 'standby' ? w : i18nText(w);
+  }
+  function ensureClientId() {
+    if (state.clientId && /^[A-Za-z0-9][A-Za-z0-9_.-]{5,63}$/.test(state.clientId)) return state.clientId;
+    let id = '';
+    try { id = localStorage.getItem(LS.clientId) || ''; } catch (e) { /* 忽略 */ }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{5,63}$/.test(id)) {
+      let rand = '';
+      try {
+        const a = new Uint8Array(12);
+        crypto.getRandomValues(a);
+        for (let i = 0; i < a.length; i++) rand += ('0' + a[i].toString(16)).slice(-2);
+      } catch (e) {
+        rand = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      }
+      id = 'dl-' + rand;
+    }
+    state.clientId = id;
+    try { localStorage.setItem(LS.clientId, id); } catch (e) { /* 忽略 */ }
+    return id;
+  }
+  function syncFpsControls(cfg) {
+    const style = $('fps-style');
+    if (style && document.activeElement !== style) style.value = cfg.style;
+    const rows = $('fps-custom-rows');
+    if (rows) rows.hidden = cfg.style !== 'custom';
+    const setCb = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+    setCb('fps-custom-no-game-enabled', cfg.noGameEnabled);
+    setCb('fps-custom-probing-enabled', cfg.probingEnabled);
+    setCb('fps-custom-blocked-enabled', cfg.blockedEnabled);
+    const setVal = (id, v) => { const el = $(id); if (el && document.activeElement !== el && el.value !== v) el.value = v; };
+    setVal('fps-custom-no-game', cfg.noGame);
+    setVal('fps-custom-probing', cfg.probing);
+    setVal('fps-custom-blocked', cfg.blocked);
+    setVal('fps-custom-active', cfg.active);
+  }
+  function readFpsPatchFromUi() {
+    const style = FPS_STYLES.indexOf($('fps-style') && $('fps-style').value) >= 0 ? $('fps-style').value : 'auto';
+    const checked = (id) => !!($(id) && $(id).checked);
+    const val = (id) => ($(id) ? String($(id).value || '').slice(0, 24) : '');
+    return {
+      fpsStyle: style,
+      fpsCustomEnabled: style === 'custom',
+      fpsCustomNoGameEnabled: checked('fps-custom-no-game-enabled'),
+      fpsCustomProbingEnabled: checked('fps-custom-probing-enabled'),
+      fpsCustomBlockedEnabled: checked('fps-custom-blocked-enabled'),
+      fpsCustomNoGame: val('fps-custom-no-game'),
+      fpsCustomProbing: val('fps-custom-probing'),
+      fpsCustomBlocked: val('fps-custom-blocked'),
+      fpsCustomActive: val('fps-custom-active')
+    };
+  }
+  function renderFps(st) {
+    const fps = (st && st.fps) || {};
+    const cfg = fpsCfgFrom(monitorSettingsNow());
+    const stateName = fps.state || 'no_game';
+    let text;
+    if (stateName === 'running' && fps.fps != null && Number.isFinite(Number(fps.fps))) {
+      text = Number(fps.fps).toFixed(1) + ' FPS';
+      if (cfg.style === 'custom' && cfg.enabled && cfg.active.trim()) text += ' ' + cfg.active.trim();
+    } else if (stateName === 'running') {
+      /* 已有游戏但这一帧还没算出数值：不出 --，按探测中/自定义词兜底 */
+      text = (cfg.style === 'custom' && cfg.enabled && cfg.active.trim())
+        ? cfg.active.trim() : (fpsWordFor(cfg, 'probing') || 'STANDBY');
+    } else if (stateName === 'error') {
+      /* 采集器缺失/异常：同样不用 N/A，显示遮蔽类酷词 */
+      text = fpsWordFor(cfg, 'blocked') || 'SHIELDED';
+    } else {
+      text = fpsWordFor(cfg, stateName);
+      if (!text) text = 'STANDBY';
+    }
+    setText('mon-fps', text);
+    const sub = fps.game || fps.detail || '—';
+    setText('mon-fps-sub', sub);
+  }
+  /* 小屏按比例缩小，避免 36px+ 大字号在 320px 手机横向溢出；用户设置值本身不变 */
+  function monitorEffectiveFontSize(base) {
+    const w = window.innerWidth || 1024;
+    const factor = w < 360 ? 0.6 : w < 480 ? 0.72 : w < 720 ? 0.86 : 1;
+    /* 大字号的时钟约为 1.6×基础字号，按视口宽度封顶，避免窄屏横向溢出（不改用户设置值） */
+    const cap = Math.max(12, Math.floor(w * 0.117));
+    return Math.max(12, Math.min(Math.round(base * factor), cap));
+  }
+  function applyMonitorSettings(s) {
+    const el = $('monitor');
+    if (!el) return;
+    const c = monitorCfgFrom(s || monitorSettingsNow());
+    const fs = monitorEffectiveFontSize(c.fontSize);
+    el.style.setProperty('--mon-fs', fs + 'px');
+    el.style.setProperty('--mon-fs-label', Math.max(11, Math.round(fs * 0.25)) + 'px');
+    el.style.setProperty('--mon-fs-sub', Math.max(12, Math.round(fs * 0.42)) + 'px');
+    el.style.setProperty('--mon-fs-clock', Math.round(fs * 1.6) + 'px');
+    el.classList.toggle('mon-list', c.layout === 'list');
+    el.classList.toggle('mon-pos-top', c.position === 'top');
+    el.classList.toggle('mon-pos-center', c.position === 'center');
+    el.classList.toggle('mon-pos-bottom', c.position === 'bottom');
+    el.classList.toggle('mon-align-left', c.align === 'left');
+    el.classList.toggle('mon-align-center', c.align === 'center');
+    el.classList.toggle('mon-align-right', c.align === 'right');
+    const items = el.querySelectorAll('[data-mon]');
+    for (let i = 0; i < items.length; i++) {
+      const idx = c.fields.indexOf(items[i].getAttribute('data-mon'));
+      items[i].hidden = idx < 0;
+      items[i].style.order = idx < 0 ? '' : String(idx);
+    }
+    syncMonitorControls(c);
+    syncFpsControls(fpsCfgFrom(s || monitorSettingsNow()));
+    renderMonitor(statusNow());
+  }
+  function syncMonitorControls(c) {
+    const fs = c.fontSize;
+    const range = $('mon-font-size'), num = $('mon-font-size-num');
+    if (range && document.activeElement !== range && range.value !== String(fs)) range.value = String(fs);
+    if (num && document.activeElement !== num && num.value !== String(fs)) num.value = String(fs);
+    setText('mon-font-size-val', fs + 'px');
+    setSelectValue('mon-layout', c.layout);
+    setSelectValue('mon-position', c.position);
+    setSelectValue('mon-align', c.align);
+    setSelectValue('mon-batt-source', c.batterySource);
+    const list = $('mon-fields');
+    if (!list) return;
+    const rows = [];
+    for (let i = 0; i < list.children.length; i++) {
+      const r = list.children[i];
+      if (r.getAttribute && r.getAttribute('data-mon-row')) rows.push(r);
+    }
+    rows.forEach((r) => {
+      const k = r.getAttribute('data-mon-row');
+      const cb = r.querySelector('input[type="checkbox"]');
+      if (cb) cb.checked = c.fields.indexOf(k) >= 0;
+    });
+    /* 显示项顺序按配置排列：已启用项在前（按配置顺序），未启用项保持在后的相对顺序 */
+    const desired = [];
+    c.fields.forEach((k) => {
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].getAttribute('data-mon-row') === k && desired.indexOf(rows[i]) < 0) { desired.push(rows[i]); break; }
+      }
+    });
+    rows.forEach((r) => { if (desired.indexOf(r) < 0) desired.push(r); });
+    desired.forEach((r) => list.appendChild(r));
+  }
+  function readMonitorFields() {
+    const out = [];
+    const list = $('mon-fields');
+    if (!list) return out;
+    const rows = list.querySelectorAll('[data-mon-row]');
+    for (let i = 0; i < rows.length; i++) {
+      const k = rows[i].getAttribute('data-mon-row');
+      const cb = rows[i].querySelector('input[type="checkbox"]');
+      if (cb && cb.checked && out.indexOf(k) < 0) out.push(k);
+    }
+    return out;
+  }
+  /* 监控设置乐观应用 + 保存；失败/成功后都以服务端配置为准回填 */
+  function saveMonitorSettings(patch) {
+    applyMonitorSettings(Object.assign({}, monitorSettingsNow(), patch));
+    if (!isPC) return saveDeviceProfile(patch);
+    return postSettings(patch).then((ok) => {
+      applyMonitorSettings();
+      if (ok) refreshDeviceProfiles(true);
+      return ok;
+    });
+  }
+  function saveDeviceProfile(patch) {
+    const epoch = state.authEpoch;
+    const seq = ++state.profileSaveSeq;
+    const run = async () => {
+      try {
+        const res = await fetch('/api/device-profile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clientId: ensureClientId(), name: deviceName(), os: detectOS(), settings: patch || {} }),
+          cache: 'no-store',
+          credentials: 'same-origin'
+        });
+        if (res.status === 401) { onAuthRequired(epoch); return false; }
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || !data.ok) {
+          toast((data && data.error) ? data.error : '方案保存失败');
+          if (seq === state.profileSaveSeq) applyMonitorSettings();
+          return false;
+        }
+        const prev = state.deviceProfiles || {};
+        const countInfo = {
+          count: data.count != null ? data.count : (prev.count != null ? prev.count : 0),
+          max: data.max != null ? data.max : (prev.max != null ? prev.max : 5),
+          full: data.full != null ? !!data.full : false
+        };
+        /* 连续修改时只让最新请求回填界面，旧响应不能覆盖用户刚做的选择 */
+        if (seq === state.profileSaveSeq) {
+          state.monitorProfile = data.profile || null;
+          if (data.profile && data.profile.settings) {
+            state.welcomeSettings = Object.assign({}, state.welcomeSettings || {}, data.profile.settings);
+          }
+          state.deviceProfiles = Object.assign({}, prev, countInfo);
+          renderDeviceProfiles();
+          applyMonitorSettings();
+        } else {
+          state.deviceProfiles = Object.assign({}, prev, countInfo);
+        }
+        return true;
+      } catch (e) {
+        toast('方案保存失败');
+        if (seq === state.profileSaveSeq) applyMonitorSettings();
+        return false;
+      }
+    };
+    /* 串行提交，保证服务端方案与界面顺序一致，且避免旧响应回滚新设置 */
+    const p = (state.profileSaveQueue || Promise.resolve()).then(run, run);
+    state.profileSaveQueue = p.catch(() => false);
+    return p;
+  }
+  function profileTimeText(ts) {
+    const d = new Date(Number(ts) * 1000);
+    if (!Number.isFinite(d.getTime())) return '—';
+    const p = (n) => (n < 10 ? '0' : '') + n;
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  function renderDeviceProfiles() {
+    const field = $('device-profiles-field');
+    if (field) field.hidden = !isPC;
+    const data = state.deviceProfiles || {};
+    const list = Array.isArray(data.profiles) ? data.profiles : [];
+    const count = data.count != null ? Number(data.count) : list.length;
+    const max = data.max != null ? Number(data.max) : 5;
+    const full = data.full != null ? !!data.full : count >= max;
+    setText('device-profile-stats', full
+      ? ('已记忆 ' + count + ' / ' + max + ' 台设备 · 已满员')
+      : ('已记忆 ' + count + ' / ' + max + ' 台设备'));
+    const mon = $('mon-profiles');
+    if (mon) {
+      if (isPC) {
+        mon.hidden = false;
+        mon.textContent = full
+          ? ('已记录 ' + count + ' / ' + max + ' 台设备 · 已满员')
+          : ('已记录 ' + count + ' / ' + max + ' 台设备');
+      } else {
+        /* 手机/平板：显示本设备方案是否已保存，以及已记录的方案数量 */
+        const saved = !!(state.monitorProfile && state.monitorProfile.settings);
+        mon.hidden = false;
+        if (saved) {
+          mon.textContent = '本设备方案 · 已记录 ' + count + ' / ' + max + ' 台设备' + (full ? ' · 已满员' : '');
+        } else if (count > 0) {
+          mon.textContent = '本设备方案未保存 · 已记录 ' + count + ' / ' + max + ' 台设备';
+        } else {
+          mon.textContent = '本设备方案未保存';
+        }
+      }
+    }
+    const box = $('device-profile-list');
+    if (!box || !isPC) return;
+    const sig = JSON.stringify([list.map((p) => [p.clientId, p.name, p.os, p.updatedAt]), count, max, full]);
+    if (sig === state.profileSig) return;
+    state.profileSig = sig;
+    box.innerHTML = list.length ? list.map((p) => {
+      const name = p.name || '设备';
+      const os = osLabel(p.os || '');
+      return '<div class="profile-row"><div class="profile-meta"><span class="profile-name">' + esc(name)
+        + '</span> · ' + esc(os) + ' · ' + esc(profileTimeText(p.updatedAt))
+        + '</div><button type="button" class="profile-del" data-profile-del="' + esc(p.clientId || '') + '">删除</button></div>';
+    }).join('') : '<span class="field-hint">暂无记忆的设备方案</span>';
+  }
+  async function refreshDeviceProfiles(force) {
+    if (!isPC) return;
+    if (!force && Date.now() - state.profilesAt < 8000) return;
+    state.profilesAt = Date.now();
+    try {
+      const res = await fetchTimeout('/api/device-profiles', 3000);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.ok) return;
+      state.deviceProfiles = {
+        profiles: Array.isArray(data.profiles) ? data.profiles : [],
+        count: data.count != null ? data.count : (data.profiles ? data.profiles.length : 0),
+        max: data.max != null ? data.max : 5,
+        full: !!data.full
+      };
+      renderDeviceProfiles();
+    } catch (e) { /* 离线/未实现：静默 */ }
+  }
+  async function deleteDeviceProfile(clientId) {
+    if (!clientId) return;
+    try {
+      const res = await fetch('/api/device-profiles/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId: clientId }),
+        cache: 'no-store',
+        credentials: 'same-origin'
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok) { toast((data && data.error) ? data.error : '删除方案失败'); return; }
+      toast('已删除该设备的监控方案');
+      refreshDeviceProfiles(true);
+    } catch (e) { toast('删除方案失败'); }
+  }
+  function formatUptime(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    const t = Math.floor(n);
+    const d = Math.floor(t / 86400), h = Math.floor((t % 86400) / 3600),
+      m = Math.floor((t % 3600) / 60), s = t % 60;
+    let src;
+    if (d > 0) src = d + '天' + h + '小时';
+    else if (h > 0) src = h + '小时' + m + '分';
+    else if (m > 0) src = m + '分' + s + '秒';
+    else src = s + '秒';
+    const i18n = window.DeepLinkI18n;
+    return (i18n && typeof i18n.translate === 'function') ? i18n.translate(src) : src;
+  }
+  let resizeTimer = null;
+  function onWindowResize() {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = null;
+      if (state.features.monitor) applyMonitorSettings();
+    }, 150);
+  }
   let monClockTimer = null;
   function updateMonitorClock() {
     const d = new Date();
@@ -298,17 +878,25 @@
     iosCompat: false, blackout: false,
     camFacing: 'user',
     cachedCode: '', pairLock: false,
-    full: null, welcomeSettings: null, wsStatus: null, wsStatusAt: 0,
+    full: null, welcomeSettings: null, monitorProfile: null,
+    deviceProfiles: null, profilesAt: 0, profileSaveTimer: null, profileSig: '',
+    profileSaveSeq: 0, profileSaveQueue: null,
+    clientId: null,
+    wsStatus: null, wsStatusAt: 0,
+    liveStatus: null, liveStatusAt: 0, lastStatusTs: -1, statusAttempts: 0,
+    statusOnline: true, statusInFlight: false, statusTimer: null, telemetryTimer: null, sensorTimer: null,
+    audioInFlight: false,
     sensors: null,
     lastFetchMs: 0, online: false,
     micStream: null, micSender: null, camStream: null, wakeLock: null, iosVid: null, wakeEpoch: 0,
+    pcm: null, pcmCtx: null,
     negotiating: false, pendingSync: false, syncTimer: null,
     syncVersion: 0, offerSeq: null,
     pcRetryCount: 0, pcRetryTimer: null, camPreviewTimer: null,
     wsWarned: false,
     authRequired: false, hasSession: false, pairingInFlight: false, authEpoch: 0,
     autoPairAttempted: false, languageSaving: false,
-    advOpen: false, fullLoading: null, fullRetryAt: 0,
+    advOpen: false, advTab: 'common', fullLoading: null, fullRetryAt: 0, fullLoadedAt: 0, camFailCount: 0,
     pollTimer: null, pollIntervalMs: 0,
     loadingCount: 0, loadingShown: false, loadingTimer: null,
     legacyTimer: null, legacyStarting: false, legacyPolling: false, legacyGen: 0
@@ -398,7 +986,7 @@
     }
     /* 只发送用户已经点过“验证”/确认过的码；输入框里尚未确认的内容不能自动提交 */
     const code = state.cachedCode || '';
-    send({ type: 'hello', name: deviceName(), os: detectOS(), code, facing: state.camFacing });
+    send({ type: 'hello', name: deviceName(), os: detectOS(), code, facing: state.camFacing, clientId: ensureClientId() });
   }
   /* 会话配对与旧浏览器降级通道（HTTP 轮询）：远程首次打开先 POST /api/pair 取会话 Cookie */
   function closeWs() {
@@ -474,6 +1062,14 @@
     state.authRequired = true;
     state.hasSession = false;
     state.full = null;
+    state.fullLoadedAt = 0;
+    state.liveStatus = null;
+    state.liveStatusAt = 0;
+    state.wsStatus = null;
+    state.wsStatusAt = 0;
+    state.lastStatusTs = -1;
+    state.statusAttempts = 0;
+    state.statusOnline = true;
     state.online = true;
     state.welcomed = false;
     state.pairRequired = false;
@@ -487,6 +1083,8 @@
     closeWs();
     closeLegacy();
     hideMonitor();
+    stopSensorPolling();
+    syncCamPreview();
     releaseWakeLock();
     resetPcRetry();
     updateConn();
@@ -609,7 +1207,7 @@
       res = await fetchTimeout('/api/device/register', 5000, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: deviceName(), os: detectOS(), facing: state.camFacing }),
+        body: JSON.stringify({ name: deviceName(), os: detectOS(), facing: state.camFacing, clientId: ensureClientId() }),
         credentials: 'same-origin'
       });
     } catch (e) {
@@ -727,6 +1325,7 @@
       ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
     } catch (e) { warnOnce('ws-create', 'WebSocket 创建失败'); return; }
     state.ws = ws;
+    ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
       state.wsWarned = false;
       sendHello();
@@ -761,6 +1360,10 @@
     ws.onerror = () => { /* onclose 会随之触发，统一在那里处理 */ };
   }
   function onWsMessage(ev) {
+    if (typeof ev.data !== 'string') {
+      if (state.pcm) playPcmFrame(ev.data);
+      return;
+    }
     let msg;
     try { msg = JSON.parse(ev.data); } catch (e) { return; }
     handleServerMessage(msg);
@@ -770,13 +1373,16 @@
       case 'welcome': onWelcome(msg); break;
       case 'answer': onAnswer(msg); break;
       case 'ice': onIce(msg); break;
-      case 'status':
-        state.wsStatus = msg.status || state.wsStatus;
+      case 'status': {
+        const st = msg.status;
+        if (!st) break;
+        state.wsStatus = st;
         state.wsStatusAt = Date.now();
-        renderStatus(state.wsStatus);
-        renderMonitor(state.wsStatus);
-        renderBatt(state.wsStatus, state.full);
+        state.statusOnline = true;
+        /* 页面隐藏时不渲染；回到前台由 resumeBackgroundWork 立即拉一轮统一刷新 */
+        if (!document.hidden) applyStatus(statusNow(), false);
         break;
+      }
       case 'devices-changed':
         if (state.full) {
           state.full.devices = msg.devices || [];
@@ -809,6 +1415,24 @@
       storeSettings(msg.settings);
       applySettings(msg.settings);
     }
+    if (msg && msg.ok && msg.monitorProfile !== undefined) {
+      state.monitorProfile = msg.monitorProfile || null;
+      if (msg.monitorProfile && msg.monitorProfile.settings) {
+        state.welcomeSettings = Object.assign({}, state.welcomeSettings || {}, msg.monitorProfile.settings);
+      }
+      applyMonitorSettings((msg.monitorProfile && msg.monitorProfile.settings) || msg.settings || monitorSettingsNow());
+    }
+    if (msg && msg.ok && (msg.deviceProfileCount != null || msg.deviceProfilesMax != null)) {
+      const prev = state.deviceProfiles || {};
+      const count = msg.deviceProfileCount != null ? msg.deviceProfileCount : (prev.count != null ? prev.count : 0);
+      const max = msg.deviceProfilesMax != null ? msg.deviceProfilesMax : (prev.max != null ? prev.max : 5);
+      state.deviceProfiles = Object.assign({}, prev, {
+        count: count,
+        max: max,
+        full: count >= max
+      });
+      renderDeviceProfiles();
+    }
     if (msg && msg.ok && msg.role === 'pc') {
       /* PC 观察者：只收状态推送 */
       state.welcomed = true;
@@ -818,6 +1442,9 @@
       refreshPairBox();
       updateConn();
       pollState();
+      pollAudio();
+      if (Date.now() - state.fullLoadedAt > 3000 || !hasAudioData()) loadFullState(false, true);
+      if (needsStatus()) pollStatus();
       return;
     }
     if (msg && msg.ok) {
@@ -838,6 +1465,10 @@
       if (state.features.wakelock) requestWakeLock();
       pollState();
       sendTelemetry();
+      if (Date.now() - state.fullLoadedAt > 3000 || !hasAudioData()) loadFullState(false, true);
+      pollStatus();
+      if (state.advOpen) startSensorPolling();
+      syncCamPreview();
     } else if (msg && msg.pairRequired) {
       state.pairRequired = true;
       state.pairLock = true;
@@ -879,7 +1510,7 @@
     updateFeatureUI(key);
     if (key === 'monitor') {
       msg.enabled ? showMonitor() : hideMonitor();
-      if (msg.enabled) loadFullState(true, true);
+      if (msg.enabled && needsStatus()) pollStatus();
     }
     if (key === 'wakelock') { msg.enabled ? requestWakeLock() : releaseWakeLock(); }
     /* 音视频功能：应用本地状态并重新协商；其余只回传确认 */
@@ -922,6 +1553,7 @@
       state.pc = null;
     }
     state.micSender = null;
+    stopPcmAudio();
     releaseRemoteAudio();
   }
   /* 是否还有音视频功能开启（监控/防睡眠不算媒体） */
@@ -948,10 +1580,9 @@
   }
   function storeSettings(s) {
     if (!s) return;
+    state.welcomeSettings = Object.assign({}, state.welcomeSettings || {}, s);
     if (state.full && state.full.settings) {
       state.full.settings = Object.assign({}, state.full.settings, s);
-    } else {
-      state.welcomeSettings = Object.assign({}, state.welcomeSettings || {}, s);
     }
   }
   function settingInt(v, fallback, lo, hi) {
@@ -962,14 +1593,61 @@
   }
   function statusIntervalSeconds(s) {
     const src = (s && s.statusInterval != null) ? s : currentSettings();
-    return settingInt(src.statusInterval, 1, 1, 10);
+    return settingInt(src.statusInterval, 1, 1, 60);
   }
-  /* 轮询间隔由服务端的 status_interval（秒，1–10）驱动，电脑与手机端共用。 */
+  /* 轻量轮询与状态轮询都由服务端 status_interval（秒，1–60）驱动，电脑与手机端共用。
+     页面隐藏时不建定时器（见 visibilitychange 的 pause/resume），回到前台立即补一轮。 */
+  function needsStatus() {
+    return isPC || state.welcomed;
+  }
   function scheduleStatePolling(seconds) {
-    const intervalSeconds = settingInt(seconds, statusIntervalSeconds(), 1, 10);
+    const intervalSeconds = settingInt(seconds, statusIntervalSeconds(), 1, 60);
     if (state.pollTimer) clearInterval(state.pollTimer);
+    if (state.statusTimer) clearInterval(state.statusTimer);
+    state.pollTimer = null;
+    state.statusTimer = null;
     state.pollIntervalMs = intervalSeconds * 1000;
+    if (document.hidden) return;
     state.pollTimer = setInterval(pollState, state.pollIntervalMs);
+    state.statusTimer = setInterval(pollStatus, state.pollIntervalMs);
+  }
+  function stopStatePolling() {
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    if (state.statusTimer) { clearInterval(state.statusTimer); state.statusTimer = null; }
+  }
+  function scheduleTelemetry() {
+    if (state.telemetryTimer) { clearInterval(state.telemetryTimer); state.telemetryTimer = null; }
+    if (document.hidden) return;
+    state.telemetryTimer = setInterval(sendTelemetry, 5000);
+  }
+  function stopTelemetry() {
+    if (state.telemetryTimer) { clearInterval(state.telemetryTimer); state.telemetryTimer = null; }
+  }
+  /* 传感器源：仅高级设置展开且页面可见时每 5 秒刷新一次 */
+  function startSensorPolling() {
+    if (state.sensorTimer) return;
+    if (!state.advOpen || document.hidden || state.authRequired) return;
+    pollSensors(true);
+    state.sensorTimer = setInterval(() => { pollSensors(false); }, 5000);
+  }
+  function stopSensorPolling() {
+    if (state.sensorTimer) { clearInterval(state.sensorTimer); state.sensorTimer = null; }
+  }
+  function pauseBackgroundWork() {
+    stopStatePolling();
+    stopTelemetry();
+    stopSensorPolling();
+    stopCamPreview();
+  }
+  function resumeBackgroundWork() {
+    scheduleStatePolling();
+    scheduleTelemetry();
+    if (state.advOpen && !state.authRequired) startSensorPolling();
+    if (state.features.wakelock) requestWakeLock();
+    pollState();
+    if (needsStatus()) pollStatus();
+    if (isPC) pollAudio();
+    syncCamPreview();
   }
   function audioConfigFrom(s) {
     s = s || {};
@@ -1160,6 +1838,41 @@
       closePc();
       return;
     }
+    /* 只有音频（无摄像头）：走 WebSocket PCM，不创建 WebRTC 连接，
+       电脑端不必为音频加载 aiortc/av/numpy；摄像头或浏览器不支持时仍走下面的 WebRTC。 */
+    if (!f.cam && (f.mic || f.speaker) && pcmSupported()) {
+      const pcmVersion = state.syncVersion;
+      state.offerSeq = null;
+      closePc();
+      try {
+        await startPcmAudio(f, pcmVersion);
+      } catch (err) {
+        if (err && err.stale) {
+          stopPcmAudio();
+          if (!state.features.mic) stopMic();
+          return;
+        }
+        if (pcmVersion !== state.syncVersion
+            && (!hasActiveMedia()
+                || (err && err.name !== 'NotAllowedError' && err.name !== 'NotFoundError'))) {
+          stopPcmAudio();
+          if (!state.features.mic) stopMic();
+          return;
+        }
+        warnOnce('negotiate', '协商失败: ' + (err && err.message ? err.message : err));
+        if (err && (err.name === 'NotAllowedError' || err.name === 'NotFoundError')) {
+          if (state.features.mic && !state.micStream) { state.features.mic = false; updateFeatureUI('mic'); }
+          if (state.features.cam && !state.camStream) { state.features.cam = false; updateFeatureUI('cam'); }
+          savePrefs(); sendFeatures();
+          toast(err.name === 'NotAllowedError' ? '音视频权限被拒绝，已关闭对应开关' : '未找到可用音视频设备');
+        } else {
+          toast('音视频协商失败：' + (err && err.message ? err.message : err));
+        }
+        stopPcmAudio();
+        closePc();
+      }
+      return;
+    }
     const version = state.syncVersion;
     state.offerSeq = null;            /* 新 PC 尚未发 offer：丢弃之前连接迟到的 answer */
     closePc();
@@ -1274,7 +1987,7 @@
     if (key === 'cam') updateCamLoading();
     if (key === 'monitor') {
       on ? showMonitor() : hideMonitor();
-      if (on) loadFullState(true, true);
+      if (on && needsStatus()) pollStatus();
     }
     echoWarnToast(key, on);
     if (key === 'mic' || key === 'speaker' || key === 'cam') {
@@ -1370,8 +2083,10 @@
     setIosCompat(false);
   }
   document.addEventListener('visibilitychange', () => {
-    /* 回到前台时若开关仍开着则重新申请（系统会自动释放旧锁） */
-    if (document.visibilityState === 'visible' && state.features.wakelock) requestWakeLock();
+    /* 统一处理后台/前台：隐藏时暂停轮询、遥测、传感器刷新与相机预览（状态采集租约随之中止）；
+       回到前台立即补一轮，并重新申请 Wake Lock（系统会在后台自动释放旧锁）。 */
+    if (document.hidden || document.visibilityState === 'hidden') pauseBackgroundWork();
+    else resumeBackgroundWork();
   });
   /* iOS 兼容模式：iOS Safari 对 Wake Lock 支持有限，
      兜底方案是让一个隐藏的 muted 视频循环播放 —— 系统认为有媒体在播放，
@@ -1481,18 +2196,72 @@
     return Math.round(v * 1024) + ' KB/s';
   }
   function statusNow() {
-    /* WS 推送与 full 轮询同受更新频率控制；间隔超过 4 秒时放宽新鲜度窗口，WS 断线则退回轮询数据。 */
+    /* 状态来源：/api/status?live=1（专用状态轮询）与 WS 推送取较新者；都过期时回退首屏 full 快照。 */
     const freshMs = Math.max(4000, statusIntervalSeconds() * 1000 + 1500);
-    if (state.wsStatus && Date.now() - state.wsStatusAt < freshMs) return state.wsStatus;
-    return state.full && state.full.status;
+    const now = Date.now();
+    const liveFresh = !!(state.liveStatus && now - state.liveStatusAt < freshMs);
+    const wsFresh = !!(state.wsStatus && now - state.wsStatusAt < freshMs);
+    if (liveFresh && wsFresh) {
+      const lt = state.liveStatus.ts != null ? Number(state.liveStatus.ts) : -1;
+      const wt = state.wsStatus.ts != null ? Number(state.wsStatus.ts) : -1;
+      return wt > lt ? state.wsStatus : state.liveStatus;
+    }
+    if (liveFresh) return state.liveStatus;
+    if (wsFresh) return state.wsStatus;
+    if (state.full && state.full.status) return state.full.status;
+    return state.liveStatus || state.wsStatus || null;
+  }
+  /* 状态卡语义：加载中 / 数据不可用 / 无传感器数据；同一快照不重复渲染 */
+  function updateStatusState(st) {
+    const panel = $('status-panel');
+    const chip = $('status-state');
+    let mode = '';
+    if (!st) mode = state.statusAttempts > 0 ? 'unavailable' : 'loading';
+    else if (state.statusOnline === false) mode = 'unavailable';
+    else if (st.hardwareSensors === false) mode = 'nosensor';
+    if (panel) {
+      panel.classList.toggle('st-loading', mode === 'loading');
+      panel.classList.toggle('st-unavailable', mode === 'unavailable');
+      panel.classList.toggle('st-nosensor', mode === 'nosensor');
+    }
+    if (!chip) return;
+    const label = mode === 'loading' ? '正在加载…'
+      : mode === 'unavailable' ? '数据不可用'
+      : mode === 'nosensor' ? '无传感器数据' : '';
+    if (!label) { chip.hidden = true; chip.textContent = ''; return; }
+    chip.hidden = false;
+    if (chip.textContent !== label) chip.textContent = label;
+    chip.className = 'chip mono ' + (mode === 'unavailable' ? 'state-bad' : 'state-warn');
+  }
+  function applyStatus(st, force) {
+    if (!st) {
+      renderStatus(null);
+      renderMonitor(null);
+      renderBatt(null, state.full);
+      updateStatusState(null);
+      return;
+    }
+    const ts = st.ts != null ? Number(st.ts) : null;
+    if (!force && ts != null && state.lastStatusTs != null && ts <= state.lastStatusTs) {
+      updateStatusState(st);
+      return;
+    }
+    if (ts != null) state.lastStatusTs = ts;
+    renderStatus(st);
+    renderBatt(st, state.full);
+    renderMonitor(st);
+    updateStatusState(st);
   }
   let sensorHintSince = 0;
   function updateSensorHint(st) {
     const el = $('sensor-hint');
+    const monHint = $('mon-sensor-hint');
+    const noSensor = !!(st && st.hardwareSensors === false);
+    if (monHint) monHint.classList.toggle('hidden', !noSensor);
     if (!el) return;
     /* 旧版服务端没有 hardwareSensors 字段时保持隐藏；虚拟机里 LHM 可能
        加载成功却没有任何温度/风扇/显存值，所以由服务端按实际读数判断。 */
-    if (!st || st.hardwareSensors !== false) {
+    if (!noSensor) {
       sensorHintSince = 0;
       el.classList.add('hidden');
       return;
@@ -1553,6 +2322,7 @@
     }
     setText('status-ts', st && st.ts ? new Date(st.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—');
     updateSensorHint(st);
+    updateStatusState(st);
   }
   /* 电量条：本机电池 + 已连设备电池 */
   function renderBatt(st, d) {
@@ -1613,8 +2383,41 @@
     setText('mon-gpu-load', '负载 ' + (gpu && gpu.load != null ? Number(gpu.load).toFixed(1) : '--') + '%');
     setText('mon-ram', ram && ram.load != null ? Number(ram.load).toFixed(0) + '%' : '--%');
     setText('mon-ram-text', ram ? Number(ram.used).toFixed(1) + '/' + Number(ram.total).toFixed(1) + 'GB' : '--/--GB');
-    setText('mon-net', net && net.down != null ? fmtNet(net.down) : '—');
-    setText('mon-net-d', '↓' + (net ? fmtNet(net.down) : '—') + '  ↑' + (net ? fmtNet(net.up) : '—'));
+    setText('mon-net', net && net.down != null ? '↓ ' + fmtNet(net.down) : '—');
+    setText('mon-net-d', '↑ ' + (net ? fmtNet(net.up) : '—'));
+    /* 电量来源可配置：phone=监控手机自身，pc=电脑电池（台式机通常没有） */
+    const batSource = monitorConfigFrom().batterySource;
+    let bat = null, batNote = '';
+    if (batSource === 'pc') {
+      bat = st && st.pcBattery;
+      if (bat && bat.level != null) batNote = '电脑';
+      else if (st) batNote = '未检测到电池';
+    } else {
+      const full = state.full || {};
+      const devs = Array.isArray(full.devices) ? full.devices : [];
+      let me = state.deviceId ? devs.find((d) => d.id === state.deviceId) : null;
+      if (!me && !state.deviceId) {
+        me = (full.primaryDevice != null
+          ? devs.find((d) => d.id === full.primaryDevice) : null)
+          || devs.find((d) => d.battery && d.battery.level != null)
+          || devs[0] || null;
+      }
+      bat = me && me.battery;
+      if (bat && bat.level != null) batNote = '手机';
+      else if (me && me.batteryNote) batNote = me.batteryNote;
+      else if (me) batNote = '不可读';
+    }
+    if (bat && bat.level != null) {
+      const lvl = Math.round(bat.level);
+      setText('mon-batt', lvl + '%' + (bat.charging ? ' ⚡' : ''));
+      setClass('mon-batt', 'mon-v' + (lvl <= 10 ? ' mon-hot' : lvl <= 20 ? ' mon-warm' : ''));
+    } else {
+      setText('mon-batt', '—');
+      setClass('mon-batt', 'mon-v');
+    }
+    setText('mon-batt-note', batNote);
+    const up = state.full && state.full.server ? state.full.server.uptime : null;
+    setText('mon-uptime', formatUptime(up));
     renderBySig('mon-fans', (fans || [])
       .map((f) => '<span class="mon-fan">' + esc(f.name) + ' <b>' + (f.rpm != null ? Math.round(f.rpm) : '—') + '</b></span>').join('')
       || '<span class="mon-fan">风扇 —</span>');
@@ -1623,6 +2426,7 @@
     renderBySig('mon-clocks', clocks
       .map((c) => '<span class="mon-clock">' + esc(c.name) + ' ' + Math.round(Number(c.mhz)) + '</span>').join('')
       || '<span class="mon-clock">—</span>');
+    renderFps(st);
   }
 
   /* ============ 渲染：摄像头 ============ */
@@ -1692,43 +2496,90 @@
     if (state.features.cam) { resetPcRetry(); stopCam(); scheduleSync(); }
     toast('已切换为' + (f === 'environment' ? '后摄' : '前摄'));
   }
-  /* 摄像头预览：用快照定时刷新（所有浏览器都支持，断流时显示占位） */
-  function startCamPreview() {
+  /* 摄像头预览：仅在 PC 观察者控制着已开摄像头的设备、且页面可见时运行；
+     失败时指数退避（1.2s → 2.4s → 4.8s → 9.6s，上限 10s），关闭/隐藏即停止。 */
+  function stopCamPreview() {
+    if (state.camPreviewTimer) { clearTimeout(state.camPreviewTimer); state.camPreviewTimer = null; }
+    state.camPreviewGen = (state.camPreviewGen || 0) + 1; /* 使在途请求的回调失效，避免重复调度链 */
+    state.camFailCount = 0;
+  }
+  function camPreviewPlaceholder() {
     const img = $('cam-preview');
-    if (!isPC || !img || state.camPreviewTimer) return;
-    const refresh = () => {
-      if (document.hidden) return;
-      /* 仅在 PC 观察者确实在控制一个已开摄像头的设备时请求快照；
-         手机端不跑预览，电脑端未启用摄像头时也不轮询 */
-      if (!camSpinnerWanted()) {
-        img.hidden = true;
-        img.removeAttribute('src');
-        const ph = $('cam-ph');
-        if (ph) ph.classList.remove('hidden');
-        setText('cam-time', '—');
-        updateCamLoading();
-        return;
+    if (img) {
+      img.hidden = true;
+      img.onload = null;
+      img.onerror = null;
+      img.removeAttribute('src');
+    }
+    const ph = $('cam-ph');
+    if (ph) ph.classList.remove('hidden');
+    setText('cam-time', '—');
+    updateCamLoading();
+  }
+  function syncCamPreview() {
+    if (!isPC || !$('cam-preview')) return;
+    if (camSpinnerWanted() && !document.hidden) {
+      if (!state.camPreviewTimer) camPreviewTick();
+    } else {
+      stopCamPreview();
+      camPreviewPlaceholder();
+    }
+  }
+  function camPreviewTick() {
+    state.camPreviewTimer = null;
+    if (!isPC || !$('cam-preview')) return;
+    if (!camSpinnerWanted() || document.hidden) { camPreviewPlaceholder(); return; }
+    const img = $('cam-preview');
+    const gen = (state.camPreviewGen = (state.camPreviewGen || 0) + 1);
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      /* 已被 stop/sync 作废的在途请求不再调度下一轮，避免出现两条并行定时链 */
+      if (gen !== state.camPreviewGen) return;
+      if (!camSpinnerWanted() || document.hidden) { stopCamPreview(); camPreviewPlaceholder(); return; }
+      if (ok) {
+        state.camFailCount = 0;
+        state.camPreviewTimer = setTimeout(camPreviewTick, 1200);
+      } else {
+        state.camFailCount = Math.min(state.camFailCount + 1, 4);
+        state.camPreviewTimer = setTimeout(camPreviewTick, Math.min(10000, 1200 * Math.pow(2, state.camFailCount)));
       }
-      img.onload = () => {
-        img.hidden = false;
-        $('cam-ph').classList.add('hidden');
-        setText('cam-time', new Date().toLocaleTimeString('zh-CN', { hour12: false }));
-        updateCamLoading();
-      };
-      img.onerror = () => {
-        img.hidden = true;
-        img.removeAttribute('src');
-        $('cam-ph').classList.remove('hidden');
-        setText('cam-time', '—');
-        updateCamLoading();
-      };
-      img.src = '/api/cam/snapshot.jpg?_=' + Date.now();
     };
-    refresh();
-    state.camPreviewTimer = setInterval(refresh, 1200);
+    img.onload = () => {
+      if (gen !== state.camPreviewGen) { done = true; return; }
+      img.hidden = false;
+      const ph = $('cam-ph');
+      if (ph) ph.classList.add('hidden');
+      setText('cam-time', new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+      updateCamLoading();
+      finish(true);
+    };
+    img.onerror = () => {
+      if (gen !== state.camPreviewGen) { done = true; return; }
+      img.hidden = true;
+      img.removeAttribute('src');
+      const ph = $('cam-ph');
+      if (ph) ph.classList.remove('hidden');
+      setText('cam-time', '—');
+      updateCamLoading();
+      finish(false);
+    };
+    img.src = '/api/cam/snapshot.jpg?_=' + Date.now();
+    /* 极端情况下图片既无 load 也无 error：12 秒兜底按失败处理，避免预览卡住 */
+    setTimeout(() => { if (!done) finish(false); }, 12000);
   }
 
   /* ============ 渲染：设备面板（手机/电脑都显示） ============ */
+  function devBattHtml(d) {
+    const bat = d.battery;
+    const battNote = d.batteryNote;
+    if (bat && bat.level != null) {
+      return batterySvg(bat.level, bat.charging) + '<span class="mono">' + Math.round(bat.level) + '%</span>';
+    }
+    if (battNote) return batterySvg(null, false) + '<span class="mono dim" title="' + esc(battNote) + '">电量不可读</span>';
+    return '<span class="mono dim">电量未知</span>';
+  }
   function deviceCard(d, isMaster) {
     const own = d.id === state.deviceId;
     const f = d.features || {};
@@ -1737,26 +2588,16 @@
       toggles = DEV_FEATURES.map((x) =>
         '<div class="dt"><span class="dt-k">' + x.label + '</span>'
         + '<span class="switch xs"><input type="checkbox" data-dev="' + esc(d.id) + '" data-feature="' + x.key + '"'
-        + (f[x.key] ? ' checked' : '') + '><span class="track"><span class="knob"></span></span></span></div>').join('');
+        + (f[x.key] ? ' checked' : '') + ' aria-label="' + esc(x.label) + '"><span class="track"><span class="knob"></span></span></span></div>').join('');
       if (!isMaster) toggles += '<button class="btn-ghost btn-master" type="button" data-primary="' + esc(d.id) + '">设为控制对象</button>';
     } else {
       toggles = DEV_FEATURES.map((x) =>
         '<span class="dt-chip' + (f[x.key] ? ' on' : '') + '">' + x.label + '</span>').join('');
     }
-    const bat = d.battery;
-    const battNote = d.batteryNote;
-    let battHtml;
-    if (bat && bat.level != null) {
-      battHtml = batterySvg(bat.level, bat.charging) + '<span class="mono">' + Math.round(bat.level) + '%</span>';
-    } else if (battNote) {
-      battHtml = batterySvg(null, false) + '<span class="mono dim" title="' + esc(battNote) + '">电量不可读</span>';
-    } else {
-      battHtml = '<span class="mono dim">电量未知</span>';
-    }
-    return '<div class="dev-card' + (own ? ' own' : '') + (isMaster ? ' master' : '') + '">'
+    return '<div class="dev-card' + (own ? ' own' : '') + (isMaster ? ' master' : '') + '" data-dev-id="' + esc(d.id) + '">'
       + '<div class="dev-head"><div class="dev-name">' + esc(d.name || '未知设备') + (own ? '<span class="tag">本机</span>' : '') + (isMaster ? '<span class="tag tag-master">' + (isPC ? '控制对象' : '电脑控制中') + '</span>' : '') + '</div>'
-      + '<div class="dev-meta mono">' + esc(osLabel(d.os)) + ' · ' + (d.latencyMs != null ? Math.round(d.latencyMs) + 'ms' : '—') + '</div></div>'
-      + '<div class="dev-batt">' + battHtml + '</div>'
+      + '<div class="dev-meta"><span class="dev-os mono">' + esc(osLabel(d.os)) + '</span> · <span class="dev-lat mono" data-lat="' + esc(d.id) + '">' + (d.latencyMs != null ? Math.round(d.latencyMs) + 'ms' : '—') + '</span></div></div>'
+      + '<div class="dev-batt" data-batt="' + esc(d.id) + '">' + devBattHtml(d) + '</div>'
       + '<div class="dev-toggles">' + toggles + '</div></div>';
   }
   function renderDevices() {
@@ -1785,8 +2626,36 @@
         }
       }
     }
-    renderBySig('dev-list', devs.map((x) => deviceCard(x, x.id === master)).join('')
-      || '<div class="empty">' + (isPC ? '暂无设备连接（手机浏览器打开本页并输入配对码）' : '暂无设备接入（用手机浏览器打开本页）') + '</div>');
+    /* 设备卡片按结构签名重建；电池/延迟等高频字段做字段级更新，不再每秒整块重建 innerHTML */
+    const list = $('dev-list');
+    if (!list) return;
+    const structSig = JSON.stringify({
+      master: master,
+      own: String(state.deviceId == null ? '' : state.deviceId),
+      list: devs.map((x) => [String(x.id), x.name || '', x.os || '', x.features || {}, x.batteryNote || ''])
+    });
+    if (list.dataset.structSig !== structSig) {
+      list.dataset.structSig = structSig;
+      const html = devs.map((x) => deviceCard(x, x.id === master)).join('')
+        || '<div class="empty">' + (isPC ? '暂无设备连接（手机浏览器打开本页并输入配对码）' : '暂无设备接入（用手机浏览器打开本页）') + '</div>';
+      if (list.dataset.sig !== html) { list.dataset.sig = html; list.innerHTML = html; }
+    }
+    if (!devs.length) return;
+    const battEls = list.querySelectorAll('[data-batt]');
+    for (let i = 0; i < battEls.length; i++) {
+      const bid = battEls[i].getAttribute('data-batt');
+      const dev = devs.filter((x) => String(x.id) === String(bid))[0];
+      if (!dev) continue;
+      const html = devBattHtml(dev);
+      if (battEls[i].dataset.sig !== html) { battEls[i].dataset.sig = html; battEls[i].innerHTML = html; }
+    }
+    const latEls = list.querySelectorAll('[data-lat]');
+    for (let j = 0; j < latEls.length; j++) {
+      const lid = latEls[j].getAttribute('data-lat');
+      const dev = devs.filter((x) => String(x.id) === String(lid))[0];
+      const txt = dev && dev.latencyMs != null ? Math.round(dev.latencyMs) + 'ms' : '—';
+      if (latEls[j].textContent !== txt) latEls[j].textContent = txt;
+    }
   }
   function fillSelect(id, list, val, noneLabel) {
     const el = $(id);
@@ -1824,6 +2693,42 @@
           const want = String(a.monitorTarget || 'auto');
           mSel.innerHTML = list.map((o) => '<option value="' + esc(o.id) + '"' + (String(o.id) === want ? ' selected' : '') + '>' + esc(o.name || o.id) + '</option>').join('');
         }
+      }
+    }
+    const mErr = $('monitor-error');
+    if (mErr) {
+      if (a.monitorError) {
+        const msg = '本机试听无法播放：请连接或唤醒扬声器/耳机，或换一个试听输出设备';
+        if (mErr.dataset.msg !== msg) {
+          mErr.dataset.msg = msg;
+          mErr.textContent = msg;
+        }
+        mErr.title = String(a.monitorError);
+        mErr.hidden = false;
+      } else {
+        if (mErr.dataset.msg) {
+          mErr.dataset.msg = '';
+          mErr.textContent = '';
+        }
+        mErr.removeAttribute('title');
+        mErr.hidden = true;
+      }
+    }
+    const mWarn = $('monitor-warning');
+    if (mWarn) {
+      const w = a.monitorWarning ? String(a.monitorWarning) : '';
+      if (w) {
+        if (mWarn.dataset.msg !== w) {
+          mWarn.dataset.msg = w;
+          mWarn.textContent = w;
+        }
+        mWarn.hidden = false;
+      } else {
+        if (mWarn.dataset.msg) {
+          mWarn.dataset.msg = '';
+          mWarn.textContent = '';
+        }
+        mWarn.hidden = true;
       }
     }
     const setLvl = (id, vId, peak) => {
@@ -1893,6 +2798,7 @@
     setSelectValue('device-mode', s.deviceMode || 'multi');
     setSelectValue('mic-aec', s.micAec === false ? '0' : '1');
     applyMonitorColor(s.monitorColor || '#00e5ff');
+    applyMonitorSettings(Object.assign({}, monitorSettingsNow(), s));
     /* 手机端：AEC 设置被改（自己或电脑端改的都算）且麦克风正开着 → 重新采集并重协商 */
     const nowAec = s.micAec !== false;
     if (lastMicAec !== null && lastMicAec !== nowAec) {
@@ -1924,8 +2830,9 @@
     lastAudioCfg = cfg;
     /* 修改更新频率后立即重排定时器；renderFull 每轮都会调用本函数，间隔没变时保持原定时器。 */
     const nextIntervalSeconds = statusIntervalSeconds(s);
-    if (state.pollTimer && state.pollIntervalMs !== nextIntervalSeconds * 1000) {
+    if (!document.hidden && state.pollTimer && state.pollIntervalMs !== nextIntervalSeconds * 1000) {
       scheduleStatePolling(nextIntervalSeconds);
+      if (needsStatus()) pollStatus();
     }
   }
   /* 温度源 / 风扇源下拉（选项来自 /api/sensors，含实时读数提示） */
@@ -1964,10 +2871,13 @@
       (err) => { clearTimeout(timer); throw err; }
     );
   }
-  async function pollSensors() {
+  /* 传感器源只在高级设置展开且页面可见时按需刷新（/api/sensors?live=1，每 5 秒一次） */
+  async function pollSensors(force) {
+    if (!force && (document.hidden || !state.advOpen)) return;
+    if (state.authRequired) return;
     const epoch = state.authEpoch;
     try {
-      const res = await fetchTimeout('/api/sensors', 3000);
+      const res = await fetchTimeout('/api/sensors?live=1', 3000);
       if (res.status === 401) { onAuthRequired(epoch); return; }
       if (res.ok) {
         state.sensors = await res.json();
@@ -2004,49 +2914,36 @@
       updateLoadingUi();
     }
   }
-  function hasRuntimeData() {
-    return !!(state.full && state.full.audio && state.full.status);
+  function hasAudioData() {
+    return !!(state.full && state.full.audio);
   }
-  function needsFullRuntime() {
-    /* 主控台与接入后的手机/平板都必须持续加载完整状态，电脑状态信息不能等展开高级设置才出现。
-       PC 观察者启动时就直接请求 full=1，WS 握手前也先启动状态采集。 */
-    if (isPC) return true;
-    if (!state.welcomed) return false;
-    return true;
-  }
-  /* 需要音频/传感器数据时显式请求 full=1；refresh=true 用于已有数据时向服务端续租。
-     续租失败保留旧数据并静默重试；首次加载失败仍按 5 秒退避并提示。 */
+  /* full=1 只用于：首屏、重连后、高级设置展开且距上次超过 30s（audio 设备列表与完整配置）。
+     常规轮询只用 /api/state?light=1；状态与传感器分别由 /api/status?live=1、/api/sensors?live=1 获取。 */
   function loadFullState(showSpinner, refresh) {
     if (state.fullLoading) return state.fullLoading;
-    const hadData = hasRuntimeData();
-    if (!refresh && hadData) {
+    if (!refresh && hasAudioData()) {
       state.fullRetryAt = 0;
       return Promise.resolve(true);
     }
-    const silentRenew = hadData && !showSpinner; /* 已有数据时的后台续租：失败不弹提示、不延迟重试 */
     const epoch = state.authEpoch;
     if (showSpinner) loadingBegin();
     const task = (async () => {
       const t0 = performance.now();
       try {
         const res = await fetchTimeout('/api/state?full=1', 15000);
-        if (res.status === 401) {
-          onAuthRequired(epoch);
-          return false;
-        }
+        if (res.status === 401) { onAuthRequired(epoch); return false; }
         if (!res.ok) {
           if (epoch === state.authEpoch) {
             warnOnce('full-load', '完整状态加载失败，稍后重试');
-            if (!silentRenew) {
-              state.fullRetryAt = Date.now() + 5000;
-              toast('完整状态加载失败，稍后重试');
-            }
+            state.fullRetryAt = Date.now() + 5000;
+            if (showSpinner) toast('完整状态加载失败，稍后重试');
           }
           return false;
         }
         const data = await res.json();
         if (epoch !== state.authEpoch) return false;
         state.full = data;
+        state.fullLoadedAt = Date.now();
         state.lastFetchMs = Math.round(performance.now() - t0);
         state.online = true;
         state.authRequired = false;
@@ -2054,16 +2951,13 @@
         state.fullRetryAt = 0;
         renderFull();
         ensureTransport();
-        pollSensors();
         if (LEGACY && IS_LOCAL) maybeAutoPair();
         return true;
       } catch (e) {
         if (epoch === state.authEpoch) {
           warnOnce('full-load', '完整状态加载失败，稍后重试');
-          if (!silentRenew) {
-            state.fullRetryAt = Date.now() + 5000;
-            toast('完整状态加载失败，稍后重试');
-          }
+          state.fullRetryAt = Date.now() + 5000;
+          if (showSpinner) toast('完整状态加载失败，稍后重试');
         }
         return false;
       }
@@ -2080,6 +2974,13 @@
     });
     state.fullLoading = wrapped;
     return wrapped;
+  }
+  /* 展开高级设置时：距上次 full 超过 30 秒才刷新一次（避免每次展开都拉 full） */
+  function refreshFullForAdv() {
+    const fresh = hasAudioData() && (Date.now() - state.fullLoadedAt < 30000);
+    if (fresh || state.fullLoading) return;
+    if (Date.now() < (state.fullRetryAt || 0)) return;
+    loadFullState(true, true);
   }
   function renderPortHint() {
     const d = state.full;
@@ -2099,10 +3000,10 @@
     const s = d.settings || {};
     const srv = d.server || {};
     const ips = (srv.allIps || []).slice();
-    const cur = String(s.publicIp || srv.publicIp || 'auto');
-    if (cur !== 'auto' && ips.indexOf(cur) < 0) ips.push(cur);
+    let cur = String(s.publicIp || srv.publicIp || 'auto');
+    if (cur !== 'auto' && ips.indexOf(cur) < 0) cur = 'auto';
     fillSelect('public-ip',
-      [{ id: 'auto', name: '自动（显示全部局域网地址）' }]
+      [{ id: 'auto', name: '自动（仅默认路由地址）' }]
         .concat(ips.map((ip) => ({ id: ip, name: ip }))),
       cur, null);
     const cEl = $('pair-code-edit');
@@ -2120,7 +3021,7 @@
     setCheck('disconnect-alert-switch', s.disconnectAlert !== false);
     const statusEl = $('status-interval');
     if (statusEl && document.activeElement !== statusEl) {
-      const iv = settingInt(s.statusInterval, 1, 1, 10);
+      const iv = settingInt(s.statusInterval, 1, 1, 60);
       if (statusEl.value !== String(iv)) statusEl.value = String(iv);
     }
   }
@@ -2163,14 +3064,17 @@
     if (d.audio) renderAudioSelects(d.audio);
     renderEchoWarn();
     renderServerSettings(d);
-    applySettings(d.settings);
+    renderDeviceProfiles();
+    if (isPC) refreshDeviceProfiles(false);
+    if (!isPC && state.welcomeSettings) applySettings(Object.assign({}, d.settings, state.welcomeSettings));
+    else applySettings(d.settings);
     renderSourceSelects();
     renderCamera(d.camera);
-    renderStatus(statusNow());
-    renderBatt(statusNow(), d);
-    renderMonitor(statusNow());
+    /* 与 WS 推送 / 状态轮询共用去重（同一 ts 不重复整块渲染状态与监控） */
+    applyStatus(statusNow(), false);
     refreshPairBox();
     updateConn();
+    syncCamPreview();
   }
   function updateConn() {
     let cls, label;
@@ -2204,17 +3108,15 @@
     else box.classList.add('hidden');
   }
 
-  /* ============ 轮询 /api/state（轻量兜底；需要时再显式加载 full） ============ */
+  /* ============ 轮询：轻量状态（/api/state?light=1） + 专用状态（/api/status?live=1） ============ */
+  function mergeLightState(data) {
+    /* light 快照里 status/audio 恒为 null；保留已加载的完整字段，只合并轻量部分 */
+    const patch = Object.assign({}, data);
+    if (!patch.audio) delete patch.audio;
+    if (patch.status == null) delete patch.status;
+    state.full = Object.assign({}, state.full || {}, patch);
+  }
   async function pollState() {
-    if (state.fullLoading) return;
-    if (needsFullRuntime()) {
-      const hasData = hasRuntimeData();
-      /* 需要完整运行时：每次轮询都请求 full=1 以续租；首次加载失败后仍按 5 秒退避，期间走轻量轮询 */
-      if (hasData || Date.now() >= (state.fullRetryAt || 0)) {
-        await loadFullState(!hasData, true);
-        return;
-      }
-    }
     const t0 = performance.now();
     const epoch = state.authEpoch;
     let data = null;
@@ -2230,12 +3132,13 @@
       return;
     }
     if (data) {
-      state.full = data;
+      mergeLightState(data);
       state.lastFetchMs = Math.round(performance.now() - t0);
       state.online = true;
       state.authRequired = false;
       if (!IS_LOCAL) state.hasSession = true;
       renderFull();
+      if (isPC) pollAudio();
       ensureTransport();
       if (LEGACY && IS_LOCAL) maybeAutoPair();
     } else if (state.full) {
@@ -2245,6 +3148,64 @@
       updateConn();
       refreshPairBox();
     }
+  }
+  /* 音频设备/电平独立轮询（PC 端）：轻量 /api/audio 只返回音频字段，避免为刷新电平每秒拉 full=1。
+     设备列表由服务端 2 秒缓存，电平每次实时读取；页面隐藏时由 pauseBackgroundWork 的轮询暂停自然停发。 */
+  async function pollAudio() {
+    if (!isPC || document.hidden || state.audioInFlight || state.authRequired) return;
+    const epoch = state.authEpoch;
+    state.audioInFlight = true;
+    try {
+      const res = await fetchTimeout('/api/audio', 4000);
+      if (res.status === 401) { onAuthRequired(epoch); return; }
+      if (!res.ok) return;
+      const data = await res.json();
+      if (epoch !== state.authEpoch) return;
+      if (!state.full) state.full = {};
+      state.full.audio = data;
+      renderAudioSelects(data);
+      renderEchoWarn();
+    } catch (e) { /* 单次音频轮询失败不打断主轮询 */ }
+    finally { state.audioInFlight = false; }
+  }
+  /* 专用状态轮询：仅页面可见且需要展示状态时按更新频率请求；每次调用续期服务端状态采集租约。
+     与 WS status 推送共用 applyStatus 去重（同一 ts 不重复渲染）。 */
+  async function pollStatus() {
+    if (state.statusInFlight || document.hidden || !needsStatus()) return;
+    const epoch = state.authEpoch;
+    state.statusInFlight = true;
+    try {
+      const res = await fetchTimeout('/api/status?live=1', 4000);
+      if (res.status === 401) { onAuthRequired(epoch); return; }
+      if (!res.ok) { markStatusFail(epoch); return; }
+      const data = await res.json();
+      if (epoch !== state.authEpoch) return;
+      state.statusAttempts++;
+      state.statusOnline = true;
+      if (data && data.status) {
+        state.liveStatus = data.status;
+        state.liveStatusAt = Date.now();
+      }
+      if (data && data.sensors) {
+        state.sensors = data.sensors;
+        renderSourceSelects();
+      }
+      applyStatus(statusNow(), false);
+      updateStatusState(statusNow());
+    } catch (e) {
+      markStatusFail(epoch);
+    } finally {
+      state.statusInFlight = false;
+    }
+  }
+  function markStatusFail(epoch) {
+    if (epoch !== undefined && epoch !== state.authEpoch) return;
+    state.statusAttempts++;
+    /* WS 推送仍在持续时，轮询偶发失败不判为“数据不可用” */
+    const wsFresh = !!(state.wsStatus
+      && Date.now() - state.wsStatusAt < Math.max(4000, statusIntervalSeconds() * 1000 + 1500));
+    state.statusOnline = wsFresh;
+    updateStatusState(statusNow());
   }
   async function postJSON(url, body) {
     const epoch = state.authEpoch;
@@ -2391,6 +3352,37 @@
       savePrefs();
       setIosCompat(e.target.checked && state.features.wakelock && !isPC);
     });
+    /* 整卡可点：点击卡片空白处/图标/标题/描述切换开关；开关与子开关自身由原生控件处理，避免双触发 */
+    $('feature-cards').addEventListener('click', (e) => {
+      const target = e.target;
+      if (!target || !target.closest) return;
+      if (target.closest('input, label, .switch, .sub-row, a, button')) return;
+      const card = target.closest('.card');
+      if (!card || !card.id || card.classList.contains('disabled')) return;
+      const box = $('feature-' + card.id.replace(/^card-/, ''));
+      if (!box || box.disabled) return;
+      box.click();
+    });
+  }
+  function selectAdvTab(name) {
+    const tabs = document.querySelectorAll('#adv-tabs [data-adv-tab]');
+    let found = false;
+    for (let i = 0; i < tabs.length; i++) if (tabs[i].getAttribute('data-adv-tab') === name) found = true;
+    if (!found) name = 'common';
+    state.advTab = name;
+    for (let i = 0; i < tabs.length; i++) {
+      const on = tabs[i].getAttribute('data-adv-tab') === name;
+      tabs[i].classList.toggle('on', on);
+      tabs[i].setAttribute('aria-selected', String(on));
+      tabs[i].setAttribute('tabindex', on ? '0' : '-1');
+    }
+    const panes = document.querySelectorAll('#adv-body [data-adv-pane]');
+    for (let j = 0; j < panes.length; j++) {
+      const on = panes[j].getAttribute('data-adv-pane') === name;
+      panes[j].hidden = !on;
+      panes[j].classList.toggle('on', on);
+    }
+    if (name === 'ui' && isPC) refreshDeviceProfiles(true);
   }
   function bindEvents() {
     $('device-name').addEventListener('change', () => { savePrefs(); sendHello(); });
@@ -2407,13 +3399,44 @@
       const clean = e.target.value.replace(/\D/g, '').slice(0, 4);
       if (e.target.value !== clean) e.target.value = clean;
     });
-    /* 高级设置折叠 */
+    /* 高级设置折叠 + 分组标签页 */
     $('adv-btn').addEventListener('click', () => {
       const open = $('adv-panel').classList.toggle('open');
       state.advOpen = !!open;
       $('adv-btn').setAttribute('aria-expanded', String(open));
-      if (open) loadFullState(true, true);
+      if (open) {
+        refreshFullForAdv();
+        startSensorPolling();
+        if (isPC) refreshDeviceProfiles(true);
+      } else {
+        stopSensorPolling();
+      }
     });
+    const advTabs = $('adv-tabs');
+    if (advTabs) {
+      advTabs.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('[data-adv-tab]') : null;
+        if (btn) selectAdvTab(btn.getAttribute('data-adv-tab'));
+      });
+      advTabs.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
+        const tabs = [];
+        for (let i = 0; i < advTabs.children.length; i++) {
+          if (advTabs.children[i].getAttribute('data-adv-tab')) tabs.push(advTabs.children[i]);
+        }
+        if (!tabs.length) return;
+        let idx = -1;
+        for (let j = 0; j < tabs.length; j++) if (tabs[j].getAttribute('aria-selected') === 'true') idx = j;
+        if (idx < 0) idx = 0;
+        if (e.key === 'ArrowLeft') idx = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === 'ArrowRight') idx = (idx + 1) % tabs.length;
+        else if (e.key === 'Home') idx = 0;
+        else idx = tabs.length - 1;
+        e.preventDefault();
+        tabs[idx].focus();
+        selectAdvTab(tabs[idx].getAttribute('data-adv-tab'));
+      });
+    }
     /* 音频设备选择 */
     $('mic-target').addEventListener('change', audioSelectHandler);
     $('loopback').addEventListener('change', audioSelectHandler);
@@ -2485,7 +3508,7 @@
     if ($('public-ip')) {
       $('public-ip').addEventListener('change', () => {
         const v = $('public-ip').value || 'auto';
-        postSettings({ publicIp: v }, v === 'auto' ? '已恢复显示全部地址' : '对外显示 IP 已保存');
+        postSettings({ publicIp: v }, v === 'auto' ? '已恢复自动选择地址' : '对外显示 IP 已保存');
       });
     }
     if ($('pair-code-edit')) {
@@ -2597,8 +3620,8 @@
       const applyStatusInterval = async () => {
         const el = $('status-interval');
         const v = Number(el.value);
-        if (!Number.isFinite(v) || Math.round(v) !== v || v < 1 || v > 10) {
-          toast('更新频率需为 1–10 之间的整数');
+        if (!Number.isFinite(v) || Math.round(v) !== v || v < 1 || v > 60) {
+          toast('更新频率需为 1–60 之间的整数');
           el.value = String(statusIntervalSeconds());
           return;
         }
@@ -2608,6 +3631,7 @@
         if (ok) {
           el.value = String(v);
           scheduleStatePolling(v);
+          if (needsStatus()) pollStatus();
         } else {
           el.value = String(statusIntervalSeconds());
         }
@@ -2645,7 +3669,7 @@
     });
     $('temp-refresh').addEventListener('click', () => {
       toast('正在刷新传感器列表…');
-      pollSensors();
+      pollSensors(true);
     });
     /* 手机麦克风回声消除（AEC）开关 */
     if ($('mic-aec')) {
@@ -2754,23 +3778,82 @@
       $('mon-color').addEventListener('change', () => {
         const v = $('mon-color').value || '#00e5ff';
         applyMonitorColor(v);
-        postJSON('/api/settings', { monitorColor: v }).then((ok) => {
-          if (ok) {
-            if (state.full && state.full.settings) state.full.settings.monitorColor = v;
-            toast('息屏显示颜色已保存');
-          } else toast('颜色保存失败');
+        saveMonitorSettings({ monitorColor: v }).then((ok) => {
+          if (ok) toast('息屏显示颜色已保存');
         });
       });
     }
     if ($('mon-color-reset')) {
       $('mon-color-reset').addEventListener('click', () => {
         applyMonitorColor('#00e5ff');
-        postJSON('/api/settings', { monitorColor: '#00e5ff' }).then((ok) => {
-          if (ok) {
-            if (state.full && state.full.settings) state.full.settings.monitorColor = '#00e5ff';
-            toast('已恢复默认颜色');
-          } else toast('保存失败');
+        saveMonitorSettings({ monitorColor: '#00e5ff' }).then((ok) => {
+          if (ok) toast('已恢复默认颜色');
         });
+      });
+    }
+    /* 监控面板自定义：字号、显示项/顺序、布局、位置、对齐（即时预览 + POST 保存，电脑/手机同步） */
+    const monFsRange = $('mon-font-size'), monFsNum = $('mon-font-size-num');
+    const onMonFsCommit = (raw) => {
+      const v = settingInt(raw, 36, 12, 96);
+      const cur = monitorConfigFrom().fontSize;
+      if (v === cur) { syncMonitorControls(monitorConfigFrom()); return; }
+      saveMonitorSettings({ monitorFontSize: v });
+    };
+    if (monFsRange) {
+      monFsRange.addEventListener('input', () => {
+        applyMonitorSettings(Object.assign({}, monitorSettingsNow(), { monitorFontSize: settingInt(monFsRange.value, 36, 12, 96) }));
+      });
+      monFsRange.addEventListener('change', () => onMonFsCommit(monFsRange.value));
+    }
+    if (monFsNum) monFsNum.addEventListener('change', () => onMonFsCommit(monFsNum.value));
+    ['mon-layout', 'mon-position', 'mon-align', 'mon-batt-source'].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener('change', () => {
+        const patch = {};
+        if (id === 'mon-layout') patch.monitorLayout = el.value === 'list' ? 'list' : 'grid';
+        else if (id === 'mon-position') patch.monitorPosition = (el.value === 'top' || el.value === 'bottom') ? el.value : 'center';
+        else if (id === 'mon-align') patch.monitorAlign = (el.value === 'left' || el.value === 'right') ? el.value : 'center';
+        else patch.monitorBatterySource = el.value === 'pc' ? 'pc' : 'phone';
+        saveMonitorSettings(patch);
+      });
+    });
+    const monFieldsEl = $('mon-fields');
+    if (monFieldsEl) {
+      monFieldsEl.addEventListener('change', (e) => {
+        const t = e.target;
+        if (!t || !t.getAttribute || t.getAttribute('data-mon-check') == null) return;
+        saveMonitorSettings({ monitorFields: readMonitorFields().join(',') });
+      });
+      monFieldsEl.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('[data-mon-move]') : null;
+        if (!btn) return;
+        const row = btn.closest('[data-mon-row]');
+        if (!row) return;
+        const dir = btn.getAttribute('data-mon-move') === 'up' ? -1 : 1;
+        const sib = dir < 0 ? row.previousElementSibling : row.nextElementSibling;
+        if (!sib || !sib.getAttribute || sib.getAttribute('data-mon-row') == null) return;
+        if (dir < 0) monFieldsEl.insertBefore(row, sib);
+        else monFieldsEl.insertBefore(sib, row);
+        saveMonitorSettings({ monitorFields: readMonitorFields().join(',') });
+        try { btn.focus(); } catch (err) { /* 忽略 */ }
+      });
+    }
+    /* 游戏帧率酷词 */
+    const fpsSave = () => saveMonitorSettings(readFpsPatchFromUi());
+    if ($('fps-style')) $('fps-style').addEventListener('change', fpsSave);
+    ['fps-custom-no-game-enabled', 'fps-custom-probing-enabled', 'fps-custom-blocked-enabled'].forEach((id) => {
+      if ($(id)) $(id).addEventListener('change', fpsSave);
+    });
+    ['fps-custom-no-game', 'fps-custom-probing', 'fps-custom-blocked', 'fps-custom-active'].forEach((id) => {
+      if ($(id)) $(id).addEventListener('change', fpsSave);
+    });
+    /* 每台设备的监控方案（仅电脑端列表） */
+    const profileList = $('device-profile-list');
+    if (profileList) {
+      profileList.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('[data-profile-del]') : null;
+        if (btn) deleteDeviceProfile(btn.getAttribute('data-profile-del'));
       });
     }
   }
@@ -2818,10 +3901,12 @@
     window.addEventListener('pageshow', function (ev) {
       if (ev && ev.persisted && LEGACY) ensureTransport();
     });
+    window.addEventListener('resize', onWindowResize);
     if (!isPC && isMobileDevice() && $('role-field')) $('role-field').style.display = 'none';
     buildCards();
     populateStaticSelects();
     bindEvents();
+    selectAdvTab('common');
     migrateLegacyPrefs();
     loadPrefs();
     disableLegacyFeatures();
@@ -2829,16 +3914,19 @@
     refreshFeatureUI();
     updateRoleUI();
     applyBlackout();
+    applyMonitorSettings();
+    renderDeviceProfiles();
     if (state.features.wakelock) requestWakeLock();
     if (state.features.monitor) showMonitor();
     if (!LEGACY && IS_LOCAL) connectWs();
     loadingBegin();
     pollState().then(loadingEnd, loadingEnd);
-    pollSensors();
+    loadFullState(true, true);
+    if (needsStatus()) pollStatus();
     scheduleStatePolling();
-    setInterval(pollSensors, 5000);
-    setInterval(sendTelemetry, 5000);
-    startCamPreview();
+    scheduleTelemetry();
+    if (state.advOpen) startSensorPolling();
+    syncCamPreview();
     updateCamFaceUI();
     updateConn();
     refreshPairBox();

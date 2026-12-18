@@ -171,7 +171,7 @@ def _launch_restarted(server, instance, host, port, multi):
 
 
 def _pick_instance(explicit, multi):
-    """选择实例槽位；auto 模式自动找第一个空闲槽位。--multi 跳过互斥锁。"""
+    """选择实例槽位。默认只保留一个实例；多开必须显式指定编号或 --multi。"""
     if explicit is not None:
         if explicit < 1 or explicit > MAX_INSTANCES:
             return None
@@ -180,10 +180,28 @@ def _pick_instance(explicit, multi):
         return None
     if multi:
         return 1
-    for i in range(1, MAX_INSTANCES + 1):
-        if _try_acquire_instance(i):
-            return i
-    return None
+    if any(_instance_running(i) for i in range(1, MAX_INSTANCES + 1)):
+        return None
+    return 1 if _try_acquire_instance(1) else None
+
+
+def _instance_running(instance):
+    """检查指定实例的互斥锁是否已被其他进程持有（不取得锁）。"""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenMutexW.restype = ctypes.c_void_p
+        k32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k32.OpenMutexW(0x00100000, False, _mutex_name(instance))
+        if h:
+            try:
+                k32.CloseHandle(h)
+            except Exception:
+                pass
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _prepare_instance_env(instance):
@@ -231,16 +249,25 @@ def main():
     parser.add_argument("--no-window", action="store_true",
                         help="仅运行 HTTP 服务，不打开托盘或窗口")
     parser.add_argument("--multi", action="store_true", help="允许多开（测试用）")
-    parser.add_argument("--instance", type=int, help="指定实例编号（1-16；默认自动选空闲槽位）")
+    parser.add_argument("--instance", type=int,
+                        help="指定实例编号（1-16；默认只运行一个实例，需要多开时手动指定）")
     parser.add_argument("--host", help="绑定地址(默认 0.0.0.0)")
     parser.add_argument("--port", type=int, help="端口(默认 8555)")
     parser.add_argument("--sensor-helper", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--status-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--cert-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     _bootstrap_venv()
     if args.sensor_helper:
         from server.sensor_helper import run_sensor_helper
         sys.exit(run_sensor_helper())
+    if args.status_worker:
+        from server.status_worker import run_status_worker
+        sys.exit(run_status_worker())
+    if args.cert_worker:
+        from server.certs import run_cert_worker
+        sys.exit(run_cert_worker())
     relaunched = _consume_relaunch_env(args)
 
     instance = _pick_instance(args.instance, args.multi)
@@ -248,11 +275,12 @@ def main():
         if args.instance is not None:
             log.warning("实例 #%s 已在运行，本次退出", args.instance)
             _alert("DeepLink深度连接 实例 #%s 已在运行中。\n\n"
-                   "请先关闭该实例，或省略 --instance 让程序自动选择空闲实例。" % args.instance)
+                   "请先关闭该实例，或改用其他 --instance 编号。" % args.instance)
         else:
-            log.warning("已运行 %d 个 DeepLink 实例，本次退出", MAX_INSTANCES)
-            _alert("DeepLink深度连接 已运行 %d 个实例（达到上限）。\n\n"
-                   "请到系统托盘或任务栏查看已有窗口。" % MAX_INSTANCES)
+            log.warning("已有 DeepLink 实例在运行，本次退出")
+            _alert("DeepLink深度连接 已在运行中。\n\n"
+                   "请从右下角系统托盘打开已有控制台；如需多开，"
+                   "请使用 --instance 2 等参数指定实例编号。")
         return
     _prepare_instance_env(instance)
     if instance > 1:
@@ -344,11 +372,14 @@ def main():
     http_thread.start()
     try:
         mgr.start()
-        return  # 用户正常关闭窗口
     except BaseException as e:
         server.set_alert_handler(None)
         log.exception("窗口模式失败，退回后台模式: %s", e)
         _alert("窗口初始化失败（可能缺少 WebView2 运行时）。\n服务已在后台运行，详情见日志：\n%LOCALAPPDATA%\\DeepLink\\logs\\app.log")
+    else:
+        server.set_alert_handler(None)
+        server.stop_threads()
+        return
     # 窗口失败回退：同一份 HTTP 服务继续跑，进程常驻
     try:
         http_thread.join()
